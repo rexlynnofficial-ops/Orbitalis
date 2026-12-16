@@ -171,6 +171,7 @@ OrbitalisAudioProcessor::OrbitalisAudioProcessor()
         juce::AudioParameterFloatAttributes().withLabel ("ms")));
 
     addParameter(inputMode=new juce::AudioParameterChoice(juce::ParameterID{"inputMode",1},"Input Mode",juce::StringArray{"Mono (Ch 1)", "L+R Sum", "L/R Split"},0));
+    addParameter(motionTriggerParameter=new juce::AudioParameterChoice(juce::ParameterID{"motionTrigger",1},"Motion Trigger",juce::StringArray{"Free", "Level", "MIDI", "Lvl+MIDI"},0));
     addParameter(freeze=new juce::AudioParameterBool(juce::ParameterID{"freeze",1},"Freeze",false));
     const auto addField = [this] (int i, juce::String id, juce::String name,
                                   float low, float high, float initial, juce::String unit)
@@ -187,6 +188,26 @@ OrbitalisAudioProcessor::OrbitalisAudioProcessor()
     for (int i = 0; i < orbitalis::maxModifiers; ++i)
         addField (5+i, "slotStrength" + juce::String (i+1), "Slot " + juce::String (i+1) + " Strength",
                   0, 200, 100, "%");
+
+    // Standard fixed DAW automation parameters for draggable Force coordinates (Slots 1..8, X/Y/Z)
+    const char* axisLabels[] { "X", "Y", "Z" };
+    for (int s = 0; s < automatedForceSlots; ++s)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            const auto id = "force" + juce::String (s + 1) + axisLabels[a];
+            const auto name = "Force " + juce::String (s + 1) + " " + axisLabels[a];
+            addParameter (forceAxisParams[(size_t) s][(size_t) a] = new juce::AudioParameterFloat (
+                juce::ParameterID { id, 1 }, name,
+                juce::NormalisableRange<float> (-50.0f, 50.0f, 0.01f), 0.0f));
+        }
+    }
+
+    for (auto& cc : ccToParam)
+        cc.store (-1, std::memory_order_relaxed);
+    for (auto& pending : pendingCcNotify)
+        pending.store (-1.0f, std::memory_order_relaxed);
+
     for(auto& level:visualTelemetry.levels) level.store(0);
 }
 
@@ -238,7 +259,126 @@ orbitalis::MotionEngine::Controls OrbitalisAudioProcessor::readControls() const
     c.speed = fieldParameter (4).get();
     for (int i = 0; i < orbitalis::maxModifiers; ++i)
         c.strength[(size_t) i] = fieldParameter (5+i).get() * 0.01f;
+    c.useForceAxisOverrides = true;
+    for (int s = 0; s < automatedForceSlots; ++s)
+        for (int a = 0; a < 3; ++a)
+            c.forceAxes[(size_t) s][(size_t) a] = forceAxisParams[(size_t) s][(size_t) a]->get();
     return c;
+}
+
+void OrbitalisAudioProcessor::syncForceAxesFromStack (const orbitalis::MotionStack& stack)
+{
+    for (int s = 0; s < automatedForceSlots; ++s)
+    {
+        float xyz[3] { 0.0f, 0.0f, 0.0f };
+        if (s < stack.count)
+        {
+            const auto& m = stack.modifiers[(size_t) s];
+            switch (m.type)
+            {
+                case orbitalis::ModifierType::wind:
+                    xyz[0] = m.velocityX; xyz[1] = m.velocityY; xyz[2] = m.velocityZ; break;
+                case orbitalis::ModifierType::vortex:
+                    xyz[0] = m.vortexCenterX; xyz[1] = 0.0f; xyz[2] = m.vortexCenterZ; break;
+                case orbitalis::ModifierType::tether:
+                    xyz[0] = m.tetherAnchorX; xyz[1] = m.tetherAnchorY; xyz[2] = m.tetherAnchorZ; break;
+                case orbitalis::ModifierType::turbulence:
+                case orbitalis::ModifierType::random:
+                    break;
+            }
+        }
+        for (int a = 0; a < 3; ++a)
+        {
+            auto* p = forceAxisParams[(size_t) s][(size_t) a];
+            static_cast<juce::AudioProcessorParameter*> (p)->setValue (p->convertTo0to1 (xyz[a]));
+        }
+    }
+}
+
+void OrbitalisAudioProcessor::setMidiCcMapping (int cc, int paramIndex) noexcept
+{
+    if (cc < 0 || cc >= numMidiCcs)
+        return;
+    clearMidiCcForParam (paramIndex);
+    ccToParam[(size_t) cc].store (paramIndex, std::memory_order_release);
+    midiMapRevision.fetch_add (1, std::memory_order_release);
+}
+
+void OrbitalisAudioProcessor::clearMidiCcForParam (int paramIndex) noexcept
+{
+    if (paramIndex < 0)
+        return;
+    for (int cc = 0; cc < numMidiCcs; ++cc)
+        if (ccToParam[(size_t) cc].load (std::memory_order_acquire) == paramIndex)
+            ccToParam[(size_t) cc].store (-1, std::memory_order_release);
+    midiMapRevision.fetch_add (1, std::memory_order_release);
+}
+
+void OrbitalisAudioProcessor::clearAllMidiMappings() noexcept
+{
+    for (int cc = 0; cc < numMidiCcs; ++cc)
+        ccToParam[(size_t) cc].store (-1, std::memory_order_release);
+    midiLearnParamIndex.store (-1, std::memory_order_release);
+    midiMapRevision.fetch_add (1, std::memory_order_release);
+}
+
+int OrbitalisAudioProcessor::getMidiCcForParam (int paramIndex) const noexcept
+{
+    if (paramIndex < 0)
+        return -1;
+    for (int cc = 0; cc < numMidiCcs; ++cc)
+        if (ccToParam[(size_t) cc].load (std::memory_order_acquire) == paramIndex)
+            return cc;
+    return -1;
+}
+
+int OrbitalisAudioProcessor::findParameterIndexById (const juce::String& paramId) const
+{
+    const auto& params = getParameters();
+    for (int i = 0; i < params.size(); ++i)
+        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (params[i]))
+            if (ranged->paramID == paramId)
+                return i;
+    return -1;
+}
+
+void OrbitalisAudioProcessor::applyStandardMidiCcMappings()
+{
+    clearAllMidiMappings();
+    struct DefaultCc { int cc; const char* id; };
+    const DefaultCc defaults[] {
+        { 1,  "orbitRate" },
+        { 16, "centerX" },
+        { 17, "centerY" },
+        { 18, "centerZ" },
+        { 19, "radius" },
+        { 20, "azimuth" },
+        { 21, "doppler" },
+        { 22, "air" }
+    };
+    for (const auto& d : defaults)
+    {
+        const int idx = findParameterIndexById (d.id);
+        if (idx >= 0)
+            ccToParam[(size_t) d.cc].store (idx, std::memory_order_release);
+    }
+    midiMapRevision.fetch_add (1, std::memory_order_release);
+}
+
+void OrbitalisAudioProcessor::flushMidiCcToHost()
+{
+    if (! hasPendingCcNotify.exchange (false, std::memory_order_acq_rel))
+        return;
+    const auto& params = getParameters();
+    for (int cc = 0; cc < numMidiCcs; ++cc)
+    {
+        const float val = pendingCcNotify[(size_t) cc].exchange (-1.0f, std::memory_order_acq_rel);
+        if (val < 0.0f)
+            continue;
+        const int pIdx = ccToParam[(size_t) cc].load (std::memory_order_acquire);
+        if (pIdx >= 0 && pIdx < params.size())
+            params[pIdx]->setValueNotifyingHost (val);
+    }
 }
 
 void OrbitalisAudioProcessor::prepareToPlay (double sampleRate, int)
@@ -246,6 +386,9 @@ void OrbitalisAudioProcessor::prepareToPlay (double sampleRate, int)
     currentSampleRate = juce::jmax (1.0, sampleRate);
 
     gainLayout = -1;
+    activeMidiNotes = 0;
+    motion.setMotionTriggerMode (
+        static_cast<orbitalis::MotionEngine::MotionTriggerMode> (motionTriggerParameter->getIndex()));
     motion.prepare (currentSampleRate);
     motion.setControls (readControls(), true);
     motion.applyModifierStackSnapshot (getModifierStack());
@@ -329,6 +472,8 @@ void OrbitalisAudioProcessor::publishVisualState (const VisualState& state) noex
     visualTelemetry.energyEnvelope.store (state.energyEnvelope, std::memory_order_relaxed);
     visualTelemetry.outputFormat.store (state.outputFormat, std::memory_order_relaxed);
     visualTelemetry.particleCount.store (state.particleCount, std::memory_order_relaxed);
+    visualTelemetry.motionActive.store (state.motionActive, std::memory_order_relaxed);
+    visualTelemetry.midiActive.store (state.midiActive, std::memory_order_relaxed);
 
     for (int i = 0; i < orbitalis::maxParticles; ++i)
     {
@@ -361,6 +506,8 @@ OrbitalisAudioProcessor::VisualState OrbitalisAudioProcessor::getVisualState() c
     state.energyEnvelope = visualTelemetry.energyEnvelope.load (std::memory_order_relaxed);
     state.outputFormat = visualTelemetry.outputFormat.load (std::memory_order_relaxed);
     state.particleCount = visualTelemetry.particleCount.load (std::memory_order_relaxed);
+    state.motionActive = visualTelemetry.motionActive.load (std::memory_order_relaxed);
+    state.midiActive = visualTelemetry.midiActive.load (std::memory_order_relaxed);
 
     for (int i = 0; i < orbitalis::maxParticles; ++i)
     {
@@ -382,10 +529,68 @@ void OrbitalisAudioProcessor::consumePendingModifierStack()
         motion.applyModifierStackSnapshot (snapshot);
 }
 
-void OrbitalisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void OrbitalisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
     consumePendingModifierStack();
+
+    // Process incoming MIDI (Note triggers & CC mapping / Learn) — lock-free & allocation-free
+    motion.setMotionTriggerMode (
+        static_cast<orbitalis::MotionEngine::MotionTriggerMode> (motionTriggerParameter->getIndex()));
+
+    const int channelFilter = midiChannel.load (std::memory_order_relaxed);
+    const auto& allParams = getParameters();
+
+    for (const auto metadata : midiMessages)
+    {
+        const auto msg = metadata.getMessage();
+        if (channelFilter > 0 && msg.getChannel() != channelFilter)
+            continue;
+
+        if (msg.isNoteOn())
+        {
+            ++activeMidiNotes;
+            motion.handleMidiNote (true, activeMidiNotes);
+        }
+        else if (msg.isNoteOff())
+        {
+            activeMidiNotes = std::max (0, activeMidiNotes - 1);
+            motion.handleMidiNote (false, activeMidiNotes);
+        }
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+        {
+            activeMidiNotes = 0;
+            motion.handleMidiNote (false, 0);
+        }
+        else if (msg.isController())
+        {
+            const int cc = msg.getControllerNumber();
+            if (cc >= 0 && cc < numMidiCcs)
+            {
+                const int learnTarget = midiLearnParamIndex.exchange (-1, std::memory_order_acq_rel);
+                if (learnTarget >= 0 && learnTarget < allParams.size())
+                {
+                    for (int k = 0; k < numMidiCcs; ++k)
+                        if (ccToParam[(size_t) k].load (std::memory_order_relaxed) == learnTarget)
+                            ccToParam[(size_t) k].store (-1, std::memory_order_relaxed);
+                    ccToParam[(size_t) cc].store (learnTarget, std::memory_order_release);
+                    midiMapRevision.fetch_add (1, std::memory_order_release);
+                }
+
+                const int pIdx = ccToParam[(size_t) cc].load (std::memory_order_acquire);
+                if (pIdx >= 0 && pIdx < allParams.size())
+                {
+                    const float normValue = static_cast<float> (msg.getControllerValue()) / 127.0f;
+                    allParams[pIdx]->setValue (normValue);
+                    pendingCcNotify[(size_t) cc].store (normValue, std::memory_order_release);
+                    hasPendingCcNotify.store (true, std::memory_order_release);
+                }
+            }
+        }
+    }
+
+    if (manualTriggerRequested.exchange (false))
+        motion.handleMidiNote (true, activeMidiNotes);
 
     auto inputBuffer = getBusBuffer (buffer, true, 0);
     auto outputBuffer = getBusBuffer (buffer, false, 0);
@@ -502,7 +707,7 @@ void OrbitalisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
             currentMotion.centerY + centerYDelta*ramp, currentMotion.centerZ + centerZDelta*ramp,
             currentMotion.radius + radiusDelta*ramp, currentMotion.orbitRate + orbitRateDelta*ramp,
             currentMotion.azimuth + azimuthDelta*ramp};
-        if (!frozen) motion.advance (params.orbitRate * float(length));
+        if (!frozen && motion.isMotionActive()) motion.advance (params.orbitRate * float(length));
         for (int i=0; i<particleCount; ++i)
         {
             const auto frame = motion.tick (i,params,ramp,lastVisualState.energyEnvelope,frozen);
@@ -565,6 +770,8 @@ void OrbitalisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
 
     lastVisualState.particleCount = particleCount;
     lastVisualState.outputFormat = currentOutputFormat;
+    lastVisualState.motionActive = motion.isMotionActive();
+    lastVisualState.midiActive = activeMidiNotes > 0;
 
     currentMotion = targetMotion;
     currentDopplerAmount = targetDopplerAmount;
@@ -589,10 +796,13 @@ orbitalis::MotionStack OrbitalisAudioProcessor::getModifierStack() const
 
 void OrbitalisAudioProcessor::setModifierStack (const orbitalis::MotionStack& stack)
 {
-    const juce::SpinLock::ScopedLockType lock (modifierStackLock);
-    uiModifierStack = stack;
-    modifierStackMailbox.publish (stack);
-    modifierStackRevision.fetch_add (1, std::memory_order_release);
+    {
+        const juce::SpinLock::ScopedLockType lock (modifierStackLock);
+        uiModifierStack = stack;
+        modifierStackMailbox.publish (stack);
+        modifierStackRevision.fetch_add (1, std::memory_order_release);
+    }
+    syncForceAxesFromStack (stack);
 }
 
 std::uint32_t OrbitalisAudioProcessor::getModifierStackRevision() const noexcept
@@ -604,7 +814,7 @@ std::unique_ptr<juce::XmlElement> OrbitalisAudioProcessor::createStateXml() cons
 {
     auto state = std::make_unique<juce::XmlElement> ("Orbitalis");
 
-    state->setAttribute ("version", 9);
+    state->setAttribute ("version", 10);
     // JUCE's normalised float round trip can perturb an exact zero.
     // All float controls use decimal steps with at most three places.
     const auto stored = [] (const juce::AudioParameterFloat* param)
@@ -614,8 +824,13 @@ std::unique_ptr<juce::XmlElement> OrbitalisAudioProcessor::createStateXml() cons
     };
     for (auto* parameter : fieldParams)
         state->setAttribute (parameter->paramID, stored (parameter));
+    for (int s = 0; s < automatedForceSlots; ++s)
+        for (int a = 0; a < 3; ++a)
+            state->setAttribute (forceAxisParams[(size_t) s][(size_t) a]->paramID,
+                                 stored (forceAxisParams[(size_t) s][(size_t) a]));
     state->setAttribute("freeze",freeze->get());
     state->setAttribute("inputMode",inputMode->getIndex());
+    state->setAttribute("motionTrigger",motionTriggerParameter->getIndex());
     state->setAttribute ("azimuth", stored (azimuthParameter));
     state->setAttribute ("orbitRate", stored (orbitRateParameter));
     state->setAttribute ("radius", stored (radiusParameter));
@@ -689,6 +904,22 @@ std::unique_ptr<juce::XmlElement> OrbitalisAudioProcessor::createStateXml() cons
         }
     }
 
+    auto* midiMap = state->createNewChildElement ("MidiMap");
+    const auto& params = getParameters();
+    for (int cc = 0; cc < numMidiCcs; ++cc)
+    {
+        const int pIdx = ccToParam[(size_t) cc].load (std::memory_order_acquire);
+        if (pIdx >= 0 && pIdx < params.size())
+        {
+            if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (params[pIdx]))
+            {
+                auto* entry = midiMap->createNewChildElement ("Map");
+                entry->setAttribute ("cc", cc);
+                entry->setAttribute ("param", ranged->paramID);
+            }
+        }
+    }
+
     return state;
 }
 
@@ -706,7 +937,7 @@ bool OrbitalisAudioProcessor::loadStateXml (const juce::XmlElement& stateRef)
         return false;
 
     const int version = state->getIntAttribute ("version", 0);
-    if (version < 1 || version > 9)
+    if (version < 1 || version > 10)
         return false;
 
 
@@ -714,6 +945,9 @@ bool OrbitalisAudioProcessor::loadStateXml (const juce::XmlElement& stateRef)
     const int storedMode = state->getIntAttribute ("inputMode", 0);
     inputMode->setValueNotifyingHost (
         inputMode->convertTo0to1 (static_cast<float> (juce::jlimit (0, 2, storedMode))));
+    const int storedTrigger = state->getIntAttribute ("motionTrigger", 0);
+    motionTriggerParameter->setValueNotifyingHost (
+        motionTriggerParameter->convertTo0to1 (static_cast<float> (juce::jlimit (0, 3, storedTrigger))));
     const auto restore = [&] (juce::AudioParameterFloat* parameter, const char* attribute)
     {
         if (! state->hasAttribute (attribute))
@@ -883,6 +1117,32 @@ bool OrbitalisAudioProcessor::loadStateXml (const juce::XmlElement& stateRef)
     }
 
     setModifierStack (stack);
+
+    if (version >= 10)
+    {
+        for (int s = 0; s < automatedForceSlots; ++s)
+            for (int a = 0; a < 3; ++a)
+                restore (forceAxisParams[(size_t) s][(size_t) a],
+                         forceAxisParams[(size_t) s][(size_t) a]->paramID.toRawUTF8());
+
+        if (auto* midiMap = state->getChildByName ("MidiMap"))
+        {
+            clearAllMidiMappings();
+            for (int i = 0; i < midiMap->getNumChildElements(); ++i)
+            {
+                if (auto* entry = midiMap->getChildElement (i); entry && entry->hasTagName ("Map"))
+                {
+                    const int cc = entry->getIntAttribute ("cc", -1);
+                    const auto paramId = entry->getStringAttribute ("param");
+                    const int pIdx = findParameterIndexById (paramId);
+                    if (cc >= 0 && cc < numMidiCcs && pIdx >= 0)
+                        ccToParam[(size_t) cc].store (pIdx, std::memory_order_release);
+                }
+            }
+            midiMapRevision.fetch_add (1, std::memory_order_release);
+        }
+    }
+
     return true;
 }
 

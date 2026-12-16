@@ -261,6 +261,7 @@ void Observatory::applySettings (const UserSettings& next, bool save)
     settings = next;
     skin.apply (settings.theme);
     audioProcessor.setDopplerQuality (settings.dopplerQuality);
+    audioProcessor.setMidiChannel (settings.midiChannel);
     if (save)
         settings.save();
     sendLookAndFeelChange();
@@ -268,6 +269,175 @@ void Observatory::applySettings (const UserSettings& next, bool save)
     stageView.repaint();
     envScopeView.repaint();
     voicesHud.repaint();
+}
+
+int Observatory::forceFieldToAxis (orbitalis::ModifierType type, int fieldIndex) const noexcept
+{
+    switch (type)
+    {
+        case MT::wind:
+        case MT::tether:
+            return (fieldIndex >= 0 && fieldIndex < 3) ? fieldIndex : -1;
+        case MT::vortex:
+            if (fieldIndex == 0) return 0; // X
+            if (fieldIndex == 1) return 2; // Z
+            return -1;
+        case MT::turbulence:
+        case MT::random:
+            return -1;
+    }
+    return -1;
+}
+
+void Observatory::beginForceAxisGesture (int slot, int axis)
+{
+    if (auto* p = audioProcessor.forceAxisParameter (slot, axis))
+        p->beginChangeGesture();
+}
+
+void Observatory::setForceAxisValue (int slot, int axis, float value)
+{
+    if (auto* p = audioProcessor.forceAxisParameter (slot, axis))
+        p->setValueNotifyingHost (p->convertTo0to1 (value));
+}
+
+void Observatory::endForceAxisGesture (int slot, int axis)
+{
+    if (auto* p = audioProcessor.forceAxisParameter (slot, axis))
+        p->endChangeGesture();
+}
+
+void Observatory::syncAutomatedForceAxesFromProcessor()
+{
+    if (drag >= 0)
+        return;
+
+    bool selectedChanged = false;
+    const int limitSlots = jmin (workingStack.count, OrbitalisAudioProcessor::automatedForceSlots);
+    for (int s = 0; s < limitSlots; ++s)
+    {
+        auto& m = workingStack.modifiers[size_t (s)];
+        auto readAxis = [this, s] (int a) -> float
+        {
+            auto* p = audioProcessor.forceAxisParameter (s, a);
+            return p ? p->get() : 0.0f;
+        };
+
+        auto syncFloat = [&] (float& dst, float val)
+        {
+            if (std::abs (dst - val) > 0.005f)
+            {
+                dst = val;
+                if (s == selectedModifierIndex)
+                    selectedChanged = true;
+            }
+        };
+
+        if (m.type == MT::wind)
+        {
+            syncFloat (m.velocityX, readAxis (0));
+            syncFloat (m.velocityY, readAxis (1));
+            syncFloat (m.velocityZ, readAxis (2));
+        }
+        else if (m.type == MT::vortex)
+        {
+            syncFloat (m.vortexCenterX, jlimit (-20.0f, 20.0f, readAxis (0)));
+            syncFloat (m.vortexCenterZ, jlimit (-20.0f, 20.0f, readAxis (2)));
+        }
+        else if (m.type == MT::tether)
+        {
+            syncFloat (m.tetherAnchorX, jlimit (-20.0f, 20.0f, readAxis (0)));
+            syncFloat (m.tetherAnchorY, jlimit (-20.0f, 20.0f, readAxis (1)));
+            syncFloat (m.tetherAnchorZ, jlimit (-20.0f, 20.0f, readAxis (2)));
+        }
+    }
+
+    if (selectedChanged && ! poolDeckActive)
+    {
+        const ScopedValueSetter<bool> guard (updatingModifierControls, true);
+        for (int i : { 0, 1, 2 })
+            if (force[size_t (i)].isVisible() && ! force[size_t (i)].isMouseButtonDown())
+                force[size_t (i)].setValue (getModifierFieldValue (i), dontSendNotification);
+    }
+}
+
+void Observatory::showKnobMidiMenu (int paramIndex, Encoder& enc)
+{
+    if (paramIndex < 0)
+        return;
+
+    const int mappedCc = audioProcessor.getMidiCcForParam (paramIndex);
+    const bool isLearning = (audioProcessor.getMidiLearnParamIndex() == paramIndex);
+
+    PopupMenu menu;
+    menu.setLookAndFeel (&skin);
+    menu.addSectionHeader (enc.caption.toUpperCase());
+    menu.addItem (1, isLearning ? "Cancel MIDI Learn" : "MIDI Learn (Move Controller CC)");
+    if (mappedCc >= 0)
+        menu.addItem (2, "Clear MIDI CC  (CC #" + String (mappedCc) + ")");
+    menu.addSeparator();
+    menu.addItem (3, "Reset to Default");
+
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&enc),
+        [safe = Component::SafePointer<Observatory> (this), paramIndex, isLearning, &enc] (int r)
+        {
+            if (! safe || r <= 0)
+                return;
+            if (r == 1)
+            {
+                if (isLearning) safe->audioProcessor.cancelMidiLearn();
+                else            safe->audioProcessor.startMidiLearn (paramIndex);
+                safe->refreshKnobMidiBadges();
+            }
+            else if (r == 2)
+            {
+                safe->audioProcessor.clearMidiCcForParam (paramIndex);
+                safe->refreshKnobMidiBadges();
+            }
+            else if (r == 3)
+            {
+                if (enc.isDoubleClickReturnEnabled())
+                    enc.setValue (enc.getDoubleClickReturnValue(), sendNotificationSync);
+            }
+        });
+}
+
+void Observatory::refreshKnobMidiBadges()
+{
+    const int learnIdx = audioProcessor.getMidiLearnParamIndex();
+    const auto rev = audioProcessor.getMidiMapRevision();
+    lastMidiMapRevision = rev;
+    lastMidiLearnParam = learnIdx;
+
+    auto updateEnc = [this, learnIdx] (Encoder& e, int pIdx)
+    {
+        if (pIdx < 0)
+        {
+            e.setMidiStatus ({}, false);
+            return;
+        }
+        const int cc = audioProcessor.getMidiCcForParam (pIdx);
+        e.setMidiStatus (cc >= 0 ? ("CC" + String (cc)) : String(), learnIdx == pIdx);
+    };
+
+    for (size_t i = 0; i < knobs.size(); ++i)
+        updateEnc (knobs[i], knobParamIndices[i]);
+
+    if (isPositiveAndBelow (selectedModifierIndex, workingStack.count))
+    {
+        const auto& m = workingStack.modifiers[size_t (selectedModifierIndex)];
+        for (int i = 0; i < 6; ++i)
+        {
+            const int axis = forceFieldToAxis (m.type, i);
+            int pIdx = -1;
+            if (axis >= 0 && selectedModifierIndex < OrbitalisAudioProcessor::automatedForceSlots)
+                if (auto* fp = audioProcessor.forceAxisParameter (selectedModifierIndex, axis))
+                    pIdx = audioProcessor.findParameterIndexById (fp->paramID);
+            updateEnc (force[size_t (i)], pIdx);
+        }
+        const auto& slotParam = audioProcessor.fieldParameter (5 + selectedModifierIndex);
+        updateEnc (force[7], audioProcessor.findParameterIndexById (slotParam.paramID));
+    }
 }
 
 void Observatory::setVoiceCountFromUi (int newCount)
@@ -291,6 +461,7 @@ void Observatory::setEngineDeck (bool pool)
     for (auto& e : knobs)      e.setVisible (showLive);
     for (auto& b : addBtns)    b.setVisible (showLive);
     for (auto& b : energyModeBtns) b.setVisible (showLive);
+    motionTriggerBtn.setVisible (showLive);
     appendBtn.setVisible (showLive);
     fieldAutoBtn.setVisible (showLive);
     backBtn.setVisible (showLive);
@@ -454,7 +625,7 @@ void Observatory::showPresetMenu()
 
 void Observatory::openSettingsOverlay()
 {
-    auto panel = std::make_unique<SettingsOverlay> (settings,
+    auto panel = std::make_unique<SettingsOverlay> (audioProcessor, settings,
         [safe = Component::SafePointer<Observatory> (this)] (const UserSettings& updated)
         {
             if (safe)
@@ -612,10 +783,44 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
         repaint (452, 618, 542, 38);
     });
 
-    // 03 Acoustics & Env mode toggles
+    // 03 Acoustics & Env: Motion Trigger Mode selector + Energy Env mode toggles
+    makeBtn (motionTriggerBtn, String::fromUTF8 ("FREE \xe2\x96\xbe"), 1152, 563, 76, 20, [this]
+    {
+        PopupMenu menu;
+        menu.setLookAndFeel (&skin);
+        menu.addSectionHeader ("MOTION TRIGGER MODE");
+        const char* names[] { "Free-Run (Continuous)", "Level Trigger (Audio)", "MIDI Note Trigger", "Level + MIDI Trigger" };
+        for (int i = 0; i < 4; ++i)
+            menu.addItem (i + 1, names[i], true, motionTriggerIndex == i);
+        menu.addSeparator();
+        menu.addItem (10, "Fire Manual Trigger Now", motionTriggerIndex != 0);
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&motionTriggerBtn),
+            [safe = Component::SafePointer<Observatory> (this)] (int r)
+            {
+                if (! safe || r <= 0) return;
+                if (r == 10)
+                {
+                    safe->audioProcessor.requestManualTrigger();
+                    return;
+                }
+                safe->motionTriggerAttachment->setValueAsCompleteGesture (float (r - 1));
+            });
+    });
+    motionTriggerBtn.setTooltip ("Motion Trigger Mode: Free-Run, Audio Level Trigger, MIDI Note Trigger, or Both");
+
+    motionTriggerAttachment = std::make_unique<ParameterAttachment> (param ("motionTrigger"), [this] (float v)
+    {
+        motionTriggerIndex = jlimit (0, 3, roundToInt (v));
+        const char* shortNames[] { "FREE", "LEVEL", "MIDI", "L+M" };
+        motionTriggerBtn.setButtonText (String (shortNames[motionTriggerIndex]) + String::fromUTF8 (" \xe2\x96\xbe"));
+        motionTriggerBtn.setToggleState (motionTriggerIndex != 0, dontSendNotification);
+        stageView.repaint();
+    });
+    motionTriggerAttachment->sendInitialUpdate();
+
     for (int i = 0; i < 2; ++i)
     {
-        makeBtn (energyModeBtns[size_t (i)], i ? "FOLLOW" : "TRIG", 1226 + i * 60, 563, 58, 20, [this, i]
+        makeBtn (energyModeBtns[size_t (i)], i ? "FLW" : "TRIG", 1236 + i * 54, 563, 52, 20, [this, i]
         {
             energyAttachment->setValueAsCompleteGesture (float (i));
         });
@@ -651,6 +856,8 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
     {
         auto& e = knobs[size_t (i)];
         e.bind (param (ids[i]));
+        knobParamIndices[size_t (i)] = audioProcessor.findParameterIndexById (ids[i]);
+        e.onRightClick = [this, i] { showKnobMidiMenu (knobParamIndices[size_t (i)], knobs[size_t (i)]); };
         e.caption = e.getName().replace ("Energy ", "");
         if (i == kOrbitSpread) e.caption = "Orbit Sprd";
         if (i == kTimeSpread)  e.caption = "Time Sprd";
@@ -682,6 +889,14 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
         addChildComponent (e);
         if (i < 7)
         {
+            e.onDragStart = [this, i]
+            {
+                if (selectedModifierIndex < 0 || selectedModifierIndex >= workingStack.count || i >= 6)
+                    return;
+                const int axis = forceFieldToAxis (workingStack.modifiers[size_t (selectedModifierIndex)].type, i);
+                if (axis >= 0)
+                    beginForceAxisGesture (selectedModifierIndex, axis);
+            };
             e.onValueChange = [this, i]
             {
                 if (updatingModifierControls || selectedModifierIndex < 0)
@@ -691,9 +906,42 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
                     workingStack.modifiers[size_t (selectedModifierIndex)].energyAmount = v * 0.01f;
                 else if (! setModifierFieldValue (i, v))
                     return;
+                else
+                {
+                    const int axis = forceFieldToAxis (workingStack.modifiers[size_t (selectedModifierIndex)].type, i);
+                    if (axis >= 0)
+                        setForceAxisValue (selectedModifierIndex, axis, v);
+                }
                 commitStack();
             };
+            e.onDragEnd = [this, i]
+            {
+                if (selectedModifierIndex < 0 || selectedModifierIndex >= workingStack.count || i >= 6)
+                    return;
+                const int axis = forceFieldToAxis (workingStack.modifiers[size_t (selectedModifierIndex)].type, i);
+                if (axis >= 0)
+                    endForceAxisGesture (selectedModifierIndex, axis);
+            };
         }
+        e.onRightClick = [this, i]
+        {
+            if (selectedModifierIndex < 0 || selectedModifierIndex >= workingStack.count)
+                return;
+            int pIdx = -1;
+            if (i == 7)
+            {
+                pIdx = audioProcessor.findParameterIndexById (audioProcessor.fieldParameter (5 + selectedModifierIndex).paramID);
+            }
+            else if (i < 6)
+            {
+                const int axis = forceFieldToAxis (workingStack.modifiers[size_t (selectedModifierIndex)].type, i);
+                if (axis >= 0)
+                    if (auto* fp = audioProcessor.forceAxisParameter (selectedModifierIndex, axis))
+                        pIdx = audioProcessor.findParameterIndexById (fp->paramID);
+            }
+            if (pIdx >= 0)
+                showKnobMidiMenu (pIdx, force[size_t (i)]);
+        };
     }
     force[6].setRange (0.0, 100.0, 0.1);
     force[6].setDoubleClickReturnValue (true, 0.0);
@@ -971,6 +1219,7 @@ void Observatory::updateModifierControls()
     force[6].setVisible (true);
     force[7].setVisible (true);
 
+    refreshKnobMidiBadges();
     repaint (452, 654, 542, 182);
 }
 
@@ -979,11 +1228,21 @@ void Observatory::updateModifierControls()
 //==============================================================================
 void Observatory::timerCallback()
 {
+    audioProcessor.flushMidiCcToHost();
+
     if (lastSeenRevision != audioProcessor.getModifierStackRevision())
     {
         if (drag >= 0)
             drag = -1;
         loadStackFromProcessor();
+    }
+
+    syncAutomatedForceAxesFromProcessor();
+
+    if (lastMidiMapRevision != audioProcessor.getMidiMapRevision()
+        || lastMidiLearnParam != audioProcessor.getMidiLearnParamIndex())
+    {
+        refreshKnobMidiBadges();
     }
 
     const int previousFormat = visual.outputFormat;
@@ -1252,8 +1511,8 @@ void Observatory::drawConsole (Graphics& g)
               464, 744, 518, 22, t.ink.withAlpha (0.68f), 12.5f);
     }
 
-    // 03 Acoustics & Env Header
-    text (g, String::fromUTF8 ("03   \xc2\xb7   ACOUSTICS & ENV"), 1012, 558, 206, 29, t.ink, 13.5f, false, Justification::centredLeft);
+    // 03 Acoustics & Env Header (compact to give Motion Trigger & Env Mode buttons breathing room)
+    text (g, String::fromUTF8 ("03 \xc2\xb7 ACOUSTICS"), 1010, 558, 138, 29, t.ink, 13.0f, false, Justification::centredLeft);
 }
 
 void Observatory::paintEnvScope (Graphics& g)
@@ -1309,6 +1568,37 @@ Observatory::Point Observatory::project (float x, float z, float y) const
     };
 }
 
+Observatory::Point Observatory::unprojectToPlaneY (Point screenPt, float planeY) const
+{
+    if (! dome)
+    {
+        const float x = (screenPt.x - stageCx) * (range / stageRadiusPx);
+        const float z = -(screenPt.y - stageCy) * (range / stageRadiusPx);
+        return { x, z };
+    }
+
+    const float s = std::sin (yaw);
+    const float c = std::cos (yaw);
+    const float sinP = jmax (0.08f, std::sin (pitch));
+    const float cosP = std::cos (pitch);
+    const float u = jmin (252.0f, 220.0f / (1.415f * sinP + 0.375f * cosP)) / range;
+
+    const float dx = (screenPt.x - stageCx) / u;
+    const float dy = (stageCy + 0.375f * range * u * cosP - screenPt.y - u * planeY * cosP) / (u * sinP);
+
+    return { c * dx + s * dy, -s * dx + c * dy };
+}
+
+float Observatory::elevationPerPixel() const
+{
+    if (! dome)
+        return range / stageRadiusPx;
+    const float sinP = std::sin (pitch);
+    const float cosP = jmax (0.15f, std::cos (pitch));
+    const float u = jmin (252.0f, 220.0f / (1.415f * sinP + 0.375f * cosP)) / range;
+    return 1.0f / (u * cosP);
+}
+
 float Observatory::depthFactor (float x, float y, float z) const
 {
     if (dome)
@@ -1331,14 +1621,23 @@ Observatory::Point Observatory::handle (int i) const
     const auto& m = workingStack.modifiers[size_t (i)];
     switch (m.type)
     {
-        case MT::wind:   return project (m.velocityX, m.velocityZ);
-        case MT::vortex: return project (m.vortexCenterX, m.vortexCenterZ);
-        case MT::tether: return project (m.tetherAnchorX, m.tetherAnchorZ);
+        case MT::wind:   return project (m.velocityX, m.velocityZ, m.velocityY);
+        case MT::vortex: return project (m.vortexCenterX, m.vortexCenterZ, 0.0f);
+        case MT::tether: return project (m.tetherAnchorX, m.tetherAnchorZ, m.tetherAnchorY);
         case MT::random:
         case MT::turbulence:
             break;
     }
     return { -100.0f, -100.0f };
+}
+
+Observatory::Point Observatory::radiusHandlePoint() const
+{
+    const float cx = float (knobs[kCenterX].getValue());
+    const float cy = float (knobs[kCenterY].getValue());
+    const float cz = float (knobs[kCenterZ].getValue());
+    const float r  = float (knobs[kRadius].getValue());
+    return project (cx + r, cz, cy);
 }
 
 void Observatory::drawStage (Graphics& g)
@@ -1408,52 +1707,6 @@ void Observatory::drawStage (Graphics& g)
                       roundToInt (p.x) - 18, roundToInt (p.y) - 7, 36, 14, dim.withAlpha (0.72f), 10.5f, true);
             }
         }
-
-        // Orbit path & interactive center/radius handles
-        const auto centre = project (float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()));
-        const float r = float (knobs[kRadius].getValue()) * stageRadiusPx / range;
-        circle (centre, r, t.accent.withAlpha (0.48f), 1.25f);
-        line (centre.translated (-10.0f, 0.0f), centre.translated (10.0f, 0.0f), t.accent.withAlpha (0.85f), 1.6f);
-        line (centre.translated (0.0f, -10.0f), centre.translated (0.0f, 10.0f), t.accent.withAlpha (0.85f), 1.6f);
-        g.setColour (t.accent.withAlpha (0.85f));
-        g.drawRect (centre.x + r - 4.5f, centre.y - 4.5f, 9.0f, 9.0f, 1.6f);
-
-        // Force field handles (2D)
-        for (int i = 0; i < workingStack.count; ++i)
-        {
-            auto& m = workingStack.modifiers[size_t (i)];
-            if (! m.enabled)
-                continue;
-            const auto p = handle (i);
-            const auto colour = tone (m.type);
-            g.setColour (colour);
-            if (m.type == MT::vortex)
-            {
-                Path contour, dashed;
-                const float radiusPx = m.vortexRadius * stageRadiusPx / range;
-                contour.addEllipse (p.x - radiusPx, p.y - radiusPx, 2.0f * radiusPx, 2.0f * radiusPx);
-                const float pattern[] { 5.0f, 5.0f };
-                PathStrokeType (1.0f).createDashedStroke (dashed, contour, pattern, 2);
-                g.setColour (colour.withAlpha (0.55f));
-                g.fillPath (dashed);
-                circle (p, 7.5f, colour, 1.8f);
-            }
-            else if (m.type == MT::wind)
-            {
-                if (p != origin)
-                    g.drawArrow ({ origin, p }, 1.6f, 9.0f, 12.0f);
-                circle (p, 4.0f, colour);
-            }
-            else if (m.type == MT::tether)
-            {
-                g.drawRect (p.x - 12.0f, p.y - 12.0f, 24.0f, 24.0f, 1.5f);
-            }
-            else
-            {
-                continue;
-            }
-            text (g, String (i + 1), roundToInt (p.x) + 10, roundToInt (p.y) - 20, 16, 15, colour, 10.8f, true);
-        }
     }
     else
     {
@@ -1473,6 +1726,135 @@ void Observatory::drawStage (Graphics& g)
             line (project (-range, v, h), project (range, v, h), rgb (0x364759));
             for (float z : { -range, range })
                 line (project (v, z), project (v, z, h), rgb (0x2a3644));
+        }
+    }
+
+    // 1b. Unified 2D & 3D Interactive Orbit Ring, Emitter Anchor (X/Y/Z), & Force Handles
+    {
+        const float cx = float (knobs[kCenterX].getValue());
+        const float cy = float (knobs[kCenterY].getValue());
+        const float cz = float (knobs[kCenterZ].getValue());
+        const float rad = float (knobs[kRadius].getValue());
+        const auto centre = project (cx, cz, cy);
+        const auto rHandle = radiusHandlePoint();
+
+        // Draw orbit circle (exact circle in 2D, projected 48-segment 3D ring in 3D)
+        if (! dome)
+        {
+            circle (centre, rad * stageRadiusPx / range, t.accent.withAlpha (0.48f), 1.25f);
+        }
+        else
+        {
+            Path ring3d, shadow3d;
+            constexpr int segs = 48;
+            for (int k = 0; k <= segs; ++k)
+            {
+                const float a = float (k) * MathConstants<float>::twoPi / float (segs);
+                const float rx = cx + rad * std::cos (a);
+                const float rz = cz + rad * std::sin (a);
+                const auto pt = project (rx, rz, cy);
+                const auto sh = project (rx, rz, 0.0f);
+                if (k == 0) { ring3d.startNewSubPath (pt); shadow3d.startNewSubPath (sh); }
+                else        { ring3d.lineTo (pt);          shadow3d.lineTo (sh); }
+            }
+            if (std::abs (cy) > 0.05f)
+            {
+                g.setColour (t.accent.withAlpha (0.16f));
+                g.strokePath (shadow3d, PathStrokeType (1.0f));
+                const auto floorCentre = project (cx, cz, 0.0f);
+                line (centre, floorCentre, t.accent.withAlpha (0.55f), 1.2f);
+                circle (floorCentre, 3.0f, t.accent.withAlpha (0.45f));
+            }
+            g.setColour (t.accent.withAlpha (0.52f));
+            g.strokePath (ring3d, PathStrokeType (1.35f));
+        }
+
+        // Center anchor crosshair (+ hover / active drag glow)
+        const bool centerHot = (hoveredHandle == -2 || drag == -2);
+        if (centerHot)
+            circle (centre, 14.0f, t.accent.withAlpha (0.20f));
+        line (centre.translated (-10.0f, 0.0f), centre.translated (10.0f, 0.0f),
+              centerHot ? Colours::white : t.accent.withAlpha (0.9f), centerHot ? 2.1f : 1.6f);
+        line (centre.translated (0.0f, -10.0f), centre.translated (0.0f, 10.0f),
+              centerHot ? Colours::white : t.accent.withAlpha (0.9f), centerHot ? 2.1f : 1.6f);
+        if ((drag == -2 && draggingElevation) || (dome && std::abs (cy) > 0.05f))
+            text (g, "Y " + String (cy, 2) + "m", roundToInt (centre.x) + 12, roundToInt (centre.y) - 18,
+                  66, 14, Colours::white.withAlpha (0.9f), 10.2f, true, Justification::centredLeft);
+
+        // Radius handle square
+        const bool radiusHot = (hoveredHandle == -3 || drag == -3);
+        if (radiusHot)
+            circle (rHandle, 11.0f, t.accent.withAlpha (0.22f));
+        g.setColour (radiusHot ? Colours::white : t.accent.withAlpha (0.9f));
+        g.drawRect (rHandle.x - 4.5f, rHandle.y - 4.5f, 9.0f, 9.0f, radiusHot ? 2.0f : 1.6f);
+
+        // Force field handles (2D & 3D)
+        for (int i = 0; i < workingStack.count; ++i)
+        {
+            const auto& m = workingStack.modifiers[size_t (i)];
+            if (! m.enabled)
+                continue;
+            const auto p = handle (i);
+            const auto colour = tone (m.type);
+            const bool isHot = (hoveredHandle == i || drag == i);
+            const bool isSel = (i == selectedModifierIndex);
+
+            if (isHot)
+                circle (p, 15.0f, colour.withAlpha (0.22f));
+
+            g.setColour (colour);
+            if (m.type == MT::vortex)
+            {
+                Path contour, dashed;
+                if (! dome)
+                {
+                    const float radiusPx = m.vortexRadius * stageRadiusPx / range;
+                    contour.addEllipse (p.x - radiusPx, p.y - radiusPx, 2.0f * radiusPx, 2.0f * radiusPx);
+                }
+                else
+                {
+                    constexpr int segs = 36;
+                    for (int k = 0; k <= segs; ++k)
+                    {
+                        const float a = float (k) * MathConstants<float>::twoPi / float (segs);
+                        const auto pt = project (m.vortexCenterX + m.vortexRadius * std::cos (a),
+                                                 m.vortexCenterZ + m.vortexRadius * std::sin (a), 0.0f);
+                        if (k == 0) contour.startNewSubPath (pt);
+                        else        contour.lineTo (pt);
+                    }
+                }
+                const float pattern[] { 5.0f, 5.0f };
+                PathStrokeType (1.0f).createDashedStroke (dashed, contour, pattern, 2);
+                g.setColour (colour.withAlpha (isSel ? 0.65f : 0.42f));
+                g.fillPath (dashed);
+                circle (p, 7.5f, isHot ? Colours::white : colour, isHot ? 2.2f : 1.8f);
+            }
+            else if (m.type == MT::wind)
+            {
+                if (dome && std::abs (m.velocityY) > 0.05f)
+                    line (p, project (m.velocityX, m.velocityZ, 0.0f), colour.withAlpha (0.4f), 1.0f);
+                if (p != origin)
+                    g.drawArrow ({ origin, p }, isHot ? 2.2f : 1.6f, 9.0f, 12.0f);
+                circle (p, isHot ? 5.2f : 4.2f, isHot ? Colours::white : colour);
+                if (drag == i && draggingElevation)
+                    text (g, "VY " + String (m.velocityY, 1), roundToInt (p.x) + 12, roundToInt (p.y) + 4,
+                          58, 14, Colours::white, 10.0f, true, Justification::centredLeft);
+            }
+            else if (m.type == MT::tether)
+            {
+                if (dome && std::abs (m.tetherAnchorY) > 0.05f)
+                    line (p, project (m.tetherAnchorX, m.tetherAnchorZ, 0.0f), colour.withAlpha (0.45f), 1.0f);
+                g.setColour (isHot ? Colours::white : colour);
+                g.drawRect (p.x - 11.0f, p.y - 11.0f, 22.0f, 22.0f, isHot ? 2.1f : 1.5f);
+                if (drag == i && draggingElevation)
+                    text (g, "Y " + String (m.tetherAnchorY, 2) + "m", roundToInt (p.x) + 14, roundToInt (p.y) + 4,
+                          62, 14, Colours::white, 10.0f, true, Justification::centredLeft);
+            }
+            else
+            {
+                continue;
+            }
+            text (g, String (i + 1), roundToInt (p.x) + 10, roundToInt (p.y) - 20, 16, 15, colour, 10.8f, true);
         }
     }
 
@@ -1614,7 +1996,32 @@ void Observatory::drawStage (Graphics& g)
         text (g, "|  " + right, 244, 10 + 17 * i, 288, 16, i ? dim : t.mod,  11.4f, true, Justification::centredLeft);
     }
 
-    // 5. Top-right Mouse-Wheel Zoom Range Pill (double-click to reset)
+    // 5. Top-right Status Badges (Trigger / MIDI) + Mouse-Wheel Zoom Range Pill
+    if (motionTriggerIndex != 0)
+    {
+        const Rectangle<float> trigPill (float (scalePillBounds.getX() - 96), 10.0f, 88.0f, 24.0f);
+        const bool active = visual.motionActive;
+        g.setColour (rgb (0x0c1118).withAlpha (0.86f));
+        g.fillRoundedRectangle (trigPill, 11.0f);
+        g.setColour (active ? rgb (0x10b981).withAlpha (0.9f) : rgb (0xf59e0b).withAlpha (0.75f));
+        g.drawRoundedRectangle (trigPill, 11.0f, 1.1f);
+        g.setColour (active ? rgb (0x10b981) : rgb (0xf59e0b));
+        g.fillEllipse (trigPill.getX() + 9.0f, trigPill.getCentreY() - 3.5f, 7.0f, 7.0f);
+        text (g, active ? "RUNNING" : "ARMED", roundToInt (trigPill.getX()) + 18, 10, 64, 24,
+              active ? rgb (0x6ee7b7) : rgb (0xfcd34d), 10.2f, true);
+    }
+
+    if (visual.midiActive)
+    {
+        const float midiX = float (scalePillBounds.getX() - (motionTriggerIndex != 0 ? 152 : 56));
+        const Rectangle<float> midiPill (midiX, 10.0f, 48.0f, 24.0f);
+        g.setColour (rgb (0x0c1118).withAlpha (0.86f));
+        g.fillRoundedRectangle (midiPill, 11.0f);
+        g.setColour (t.mod);
+        g.drawRoundedRectangle (midiPill, 11.0f, 1.1f);
+        text (g, "MIDI", roundToInt (midiPill.getX()), 10, 48, 24, t.mod, 10.2f, true);
+    }
+
     g.setColour (rgb (0x0c1118).withAlpha (0.84f));
     g.fillRoundedRectangle (scalePillBounds.toFloat(), 11.0f);
     g.setColour (rgb (0x364454).withAlpha (0.8f));
@@ -1624,11 +2031,11 @@ void Observatory::drawStage (Graphics& g)
           t.digits, 11.5f, true);
 
     // 6. Footer hints
-    text (g, dome ? "3D VIEW   /   DRAG TO ORBIT CAMERA   /   WHEEL TO ZOOM"
-                  : "2D TOP-DOWN (XZ)   /   FRONT +Z   RIGHT +X   /   WHEEL TO ZOOM",
-          18, stageH - 28, 430, 20, dim.withAlpha (0.75f), 10.5f, true, Justification::centredLeft);
-    text (g, "DOUBLE-CLICK SCALE TO RESET", stageW - 210, stageH - 28, 196, 20,
-          dim.withAlpha (0.58f), 10.2f, true, Justification::centredRight);
+    text (g, dome ? "3D VIEW   /   DRAG HANDLES (SHIFT = Y)   /   DRAG SPACE TO ORBIT   /   WHEEL TO ZOOM"
+                  : "2D VIEW (XZ)   /   DRAG HANDLES (SHIFT = Y)   /   WHEEL TO ZOOM",
+          18, stageH - 28, 620, 20, dim.withAlpha (0.75f), 10.3f, true, Justification::centredLeft);
+    text (g, "RIGHT-CLICK KNOBS FOR MIDI LEARN", stageW - 236, stageH - 28, 222, 20,
+          dim.withAlpha (0.62f), 10.0f, true, Justification::centredRight);
 }
 
 //==============================================================================
@@ -1825,11 +2232,79 @@ void Observatory::stageMouseDoubleClick (const MouseEvent& e)
     }
 }
 
+int Observatory::hitTestStageHandle (Point p) const
+{
+    const auto centre = project (float (knobs[kCenterX].getValue()),
+                                 float (knobs[kCenterZ].getValue()),
+                                 float (knobs[kCenterY].getValue()));
+    const auto rHandle = radiusHandlePoint();
+
+    float best = 13.0f;
+    int hit = -1;
+    auto candidate = [&] (int target, float d)
+    {
+        if (d < best)
+        {
+            best = d;
+            hit = target;
+        }
+    };
+
+    candidate (-2, p.getDistanceFrom (centre));
+    candidate (-3, p.getDistanceFrom (rHandle));
+
+    for (int i = 0; i < workingStack.count; ++i)
+    {
+        const auto& m = workingStack.modifiers[size_t (i)];
+        if (! m.enabled || m.type == MT::random || m.type == MT::turbulence)
+            continue;
+        const auto hp = handle (i);
+        const auto delta = p - hp;
+        float d = delta.getDistanceFromOrigin();
+        if (m.type == MT::tether) d = jmin (d, std::abs (jmax (std::abs (delta.x), std::abs (delta.y)) - 11.0f));
+        if (m.type == MT::vortex) d = jmin (d, std::abs (d - 7.5f));
+        if (m.type == MT::wind)   d = std::abs (d - 3.0f);
+        if (i == selectedModifierIndex) d -= 0.15f;
+        candidate (i, d);
+    }
+
+    return hit;
+}
+
+void Observatory::stageMouseMove (const MouseEvent& e)
+{
+    if (e.x >= stageW)
+    {
+        if (hoveredHandle != -1)
+        {
+            hoveredHandle = -1;
+            stageView.setMouseCursor (MouseCursor::NormalCursor);
+            stageView.repaint();
+        }
+        return;
+    }
+
+    const int nextHover = hitTestStageHandle (e.position);
+    if (nextHover != hoveredHandle)
+    {
+        hoveredHandle = nextHover;
+        stageView.setMouseCursor (hoveredHandle != -1 ? MouseCursor::DraggingHandCursor
+                                                      : MouseCursor::NormalCursor);
+        stageView.repaint();
+    }
+}
+
 void Observatory::stageMouseDown (const MouseEvent& e)
 {
     if (e.x >= stageW)
         return;
-    if (dome)
+
+    drag = hitTestStageHandle (e.position);
+    draggingElevation = e.mods.isShiftDown();
+    dragStartMouseY = e.position.y;
+
+    // Empty space in 3D orbits camera
+    if (drag == -1 && dome)
     {
         drag = -4;
         oldYaw = yaw;
@@ -1837,51 +2312,46 @@ void Observatory::stageMouseDown (const MouseEvent& e)
         return;
     }
 
-    const auto centre = project (float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()));
-    const auto p = e.position;
-    float best = 11.0f;
-    drag = -1;
-    auto candidate = [&] (int target, float d)
-    {
-        if (d < best)
-        {
-            best = d;
-            drag = target;
-        }
-    };
-
-    candidate (-2, p.getDistanceFrom (centre));
-    candidate (-3, p.getDistanceFrom (centre.translated (float (knobs[kRadius].getValue()) * stageRadiusPx / range, 0.0f)));
-
-    for (int i = 0; i < workingStack.count; ++i)
-    {
-        auto& m = workingStack.modifiers[size_t (i)];
-        if (! m.enabled || m.type == MT::random || m.type == MT::turbulence)
-            continue;
-        const auto delta = p - handle (i);
-        float d = delta.getDistanceFromOrigin();
-        if (m.type == MT::tether) d = std::abs (jmax (std::abs (delta.x), std::abs (delta.y)) - 12.0f);
-        if (m.type == MT::vortex) d = std::abs (d - 7.5f);
-        if (m.type == MT::wind)   d = std::abs (d - 3.0f);
-        if (i == selectedModifierIndex) d -= 0.1f;
-        if (handle (i).getDistanceFrom (centre) > 16.0f && delta.getDistanceFromOrigin() < 7.0f)
-            d = jmin (d, delta.getDistanceFromOrigin());
-        candidate (i, d);
-    }
-
-    if (drag >= 0)
+    if (drag >= 0 && drag < workingStack.count)
     {
         selectedModifierIndex = drag;
         updateModifierList();
         updateModifierControls();
+
+        const auto& m = workingStack.modifiers[size_t (drag)];
+        if (m.type == MT::wind)
+        {
+            dragStartY = dragPlaneY = m.velocityY;
+            beginForceAxisGesture (drag, 0);
+            beginForceAxisGesture (drag, 1);
+            beginForceAxisGesture (drag, 2);
+        }
+        else if (m.type == MT::vortex)
+        {
+            dragStartY = dragPlaneY = 0.0f;
+            beginForceAxisGesture (drag, 0);
+            beginForceAxisGesture (drag, 2);
+        }
+        else if (m.type == MT::tether)
+        {
+            dragStartY = dragPlaneY = m.tetherAnchorY;
+            beginForceAxisGesture (drag, 0);
+            beginForceAxisGesture (drag, 1);
+            beginForceAxisGesture (drag, 2);
+        }
     }
-    if (drag == -2)
+    else if (drag == -2)
     {
+        dragStartY = dragPlaneY = float (knobs[kCenterY].getValue());
         param ("centerX").beginChangeGesture();
+        param ("centerY").beginChangeGesture();
         param ("centerZ").beginChangeGesture();
     }
-    if (drag == -3)
+    else if (drag == -3)
+    {
+        dragPlaneY = float (knobs[kCenterY].getValue());
         param ("radius").beginChangeGesture();
+    }
 }
 
 void Observatory::stageMouseDrag (const MouseEvent& e)
@@ -1897,8 +2367,23 @@ void Observatory::stageMouseDrag (const MouseEvent& e)
         return;
     }
 
-    const auto v = (e.position - Point (stageCx, stageCy)) * (range / stageRadiusPx);
-    auto set = [this] (const char* id, float value)
+    // Allow toggling Shift mid-drag cleanly without jumping
+    const bool shiftNow = e.mods.isShiftDown();
+    if (shiftNow != draggingElevation)
+    {
+        draggingElevation = shiftNow;
+        dragStartMouseY = e.position.y;
+        if (drag == -2)
+            dragStartY = dragPlaneY = float (knobs[kCenterY].getValue());
+        else if (drag >= 0 && drag < workingStack.count)
+        {
+            const auto& m = workingStack.modifiers[size_t (drag)];
+            dragStartY = dragPlaneY = (m.type == MT::wind ? m.velocityY
+                                      : (m.type == MT::tether ? m.tetherAnchorY : 0.0f));
+        }
+    }
+
+    auto setParamValue = [this] (const char* id, float value)
     {
         auto& p = param (id);
         p.setValueNotifyingHost (p.convertTo0to1 (value));
@@ -1906,23 +2391,55 @@ void Observatory::stageMouseDrag (const MouseEvent& e)
 
     if (drag == -2)
     {
-        set ("centerX", v.x);
-        set ("centerZ", -v.y);
+        if (draggingElevation)
+        {
+            const float nextY = jlimit (-20.0f, 20.0f, dragStartY - (e.position.y - dragStartMouseY) * elevationPerPixel());
+            dragPlaneY = nextY;
+            setParamValue ("centerY", nextY);
+        }
+        else
+        {
+            const auto xz = unprojectToPlaneY (e.position, dragPlaneY);
+            setParamValue ("centerX", jlimit (-20.0f, 20.0f, xz.x));
+            setParamValue ("centerZ", jlimit (-20.0f, 20.0f, xz.y));
+        }
     }
     else if (drag == -3)
     {
-        set ("radius", v.getDistanceFrom ({ float (knobs[kCenterX].getValue()), -float (knobs[kCenterZ].getValue()) }));
+        const auto xz = unprojectToPlaneY (e.position, dragPlaneY);
+        const float r = xz.getDistanceFrom ({ float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()) });
+        setParamValue ("radius", jlimit (0.0f, 20.0f, r));
     }
     else if (drag >= 0 && drag < workingStack.count)
     {
         auto& m = workingStack.modifiers[size_t (drag)];
         const float maxValue = (m.type == MT::wind) ? 50.0f : 20.0f;
-        setModifierFieldValue (0, jlimit (-maxValue, maxValue, v.x));
-        setModifierFieldValue (m.type == MT::vortex ? 1 : 2, jlimit (-maxValue, maxValue, -v.y));
+
+        if (draggingElevation && (m.type == MT::wind || m.type == MT::tether))
+        {
+            const float nextY = jlimit (-maxValue, maxValue, dragStartY - (e.position.y - dragStartMouseY) * elevationPerPixel());
+            dragPlaneY = nextY;
+            setModifierFieldValue (1, nextY);
+            setForceAxisValue (drag, 1, nextY);
+        }
+        else
+        {
+            const auto xz = unprojectToPlaneY (e.position, dragPlaneY);
+            const float nx = jlimit (-maxValue, maxValue, xz.x);
+            const float nz = jlimit (-maxValue, maxValue, xz.y);
+            setModifierFieldValue (0, nx);
+            setModifierFieldValue (m.type == MT::vortex ? 1 : 2, nz);
+            setForceAxisValue (drag, 0, nx);
+            setForceAxisValue (drag, 2, nz);
+        }
+
         commitStack();
+        const ScopedValueSetter<bool> guard (updatingModifierControls, true);
         for (int i : { 0, 1, 2 })
-            force[size_t (i)].setValue (getModifierFieldValue (i), dontSendNotification);
+            if (force[size_t (i)].isVisible())
+                force[size_t (i)].setValue (getModifierFieldValue (i), dontSendNotification);
     }
+
     stageView.repaint();
 }
 
@@ -1931,11 +2448,30 @@ void Observatory::stageMouseUp (const MouseEvent&)
     if (drag == -2)
     {
         param ("centerX").endChangeGesture();
+        param ("centerY").endChangeGesture();
         param ("centerZ").endChangeGesture();
     }
-    if (drag == -3)
+    else if (drag == -3)
+    {
         param ("radius").endChangeGesture();
+    }
+    else if (drag >= 0 && drag < workingStack.count)
+    {
+        const auto type = workingStack.modifiers[size_t (drag)].type;
+        if (type == MT::wind || type == MT::tether)
+        {
+            endForceAxisGesture (drag, 0);
+            endForceAxisGesture (drag, 1);
+            endForceAxisGesture (drag, 2);
+        }
+        else if (type == MT::vortex)
+        {
+            endForceAxisGesture (drag, 0);
+            endForceAxisGesture (drag, 2);
+        }
+    }
     drag = -1;
+    draggingElevation = false;
 }
 
 //==============================================================================

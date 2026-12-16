@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OrbitalisLookAndFeel.h"
+#include "PluginProcessor.h"
 #include "UserSettings.h"
 #include <array>
 #include <functional>
@@ -10,8 +11,10 @@ namespace orbitalis::ui
 class SettingsOverlay final : public Component
 {
 public:
-    SettingsOverlay (UserSettings initial, std::function<void (const UserSettings&)> onChange)
-        : settings (initial), changed (std::move (onChange))
+    SettingsOverlay (OrbitalisAudioProcessor& processor,
+                     UserSettings initial,
+                     std::function<void (const UserSettings&)> onChange)
+        : audioProcessor (processor), settings (initial), changed (std::move (onChange))
     {
         skin.apply (settings.theme);
         setLookAndFeel (&skin);
@@ -111,9 +114,9 @@ public:
             notify();
         };
 
-        // MIDI Channel selector (reserved & persisted for Phase 2)
+        // MIDI Channel selector & CC Preset Actions (Live in Phase 2)
         addAndMakeVisible (midiChannelBtn);
-        midiChannelBtn.setBounds (186, 404, 120, 24);
+        midiChannelBtn.setBounds (186, 404, 112, 24);
         midiChannelBtn.onClick = [this]
         {
             PopupMenu menu;
@@ -131,8 +134,27 @@ public:
                 });
         };
 
+        addAndMakeVisible (midiStdMapBtn);
+        midiStdMapBtn.setButtonText ("Default CCs");
+        midiStdMapBtn.setBounds (306, 404, 118, 24);
+        midiStdMapBtn.setTooltip ("Map CC1=Rate, CC16-18=Center XYZ, CC19=Radius, CC20=Azimuth, CC21=Doppler, CC22=Air");
+        midiStdMapBtn.onClick = [this]
+        {
+            audioProcessor.applyStandardMidiCcMappings();
+            repaint();
+        };
+
+        addAndMakeVisible (midiClearBtn);
+        midiClearBtn.setButtonText ("Clear All CCs");
+        midiClearBtn.setBounds (306, 434, 118, 22);
+        midiClearBtn.onClick = [this]
+        {
+            audioProcessor.clearAllMidiMappings();
+            repaint();
+        };
+
         refreshStates();
-        setSize (448, 456);
+        setSize (448, 474);
     }
 
     ~SettingsOverlay() override { setLookAndFeel (nullptr); }
@@ -155,7 +177,7 @@ public:
 
         auto section = [&] (const char* title, int y)
         {
-            text (g, title, 24, y, 260, 18, t.ink.withAlpha (0.88f), 11.0f, true, Justification::centredLeft);
+            text (g, title, 24, y, 280, 18, t.ink.withAlpha (0.88f), 11.0f, true, Justification::centredLeft);
         };
 
         section ("INTERFACE THEME", 54);
@@ -170,12 +192,21 @@ public:
 
         g.setColour (t.base.withAlpha (0.6f));
         g.drawHorizontalLine (378, 24.0f, 424.0f);
-        section ("MIDI & CONTROLLER  (PHASE 2 READY)", 384);
+        section ("MIDI INPUT & CONTROLLER MAPPING", 384);
         text (g, "Input Channel", 24, 404, 156, 24, t.ink.withAlpha (0.8f), 11.2f, false, Justification::centredLeft);
-        text (g, "CC Learn: Phase 2", 316, 404, 112, 24, t.ink.withAlpha (0.5f), 10.5f, true, Justification::centredRight);
+
+        int mappedCount = 0;
+        const auto& params = audioProcessor.getParameters();
+        for (int i = 0; i < params.size(); ++i)
+            if (audioProcessor.getMidiCcForParam (i) >= 0)
+                ++mappedCount;
+
+        text (g, "Right-click any knob to MIDI Learn  (" + String (mappedCount) + " mapped)",
+              24, 435, 276, 20, t.ink.withAlpha (0.68f), 10.2f, true, Justification::centredLeft);
     }
 
 private:
+    OrbitalisAudioProcessor& audioProcessor;
     UserSettings settings;
     std::function<void (const UserSettings&)> changed;
     Skin skin;
@@ -185,7 +216,7 @@ private:
     std::array<TextButton, 3> gridButtons;
     std::array<TextButton, 3> dopplerButtons;
     std::array<TextButton, 6> primaryButtons, swarmButtons, bedButtons, heightButtons;
-    TextButton resetColoursBtn, midiChannelBtn;
+    TextButton resetColoursBtn, midiChannelBtn, midiStdMapBtn, midiClearBtn;
 
     void refreshStates()
     {

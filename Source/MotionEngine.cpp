@@ -76,6 +76,49 @@ void MotionEngine::setControls (const Controls& controls, bool initialise) noexc
     }
 }
 
+void MotionEngine::setMotionTriggerMode (MotionTriggerMode mode) noexcept
+{
+    if (triggerMode == mode)
+        return;
+    triggerMode = mode;
+    if (triggerMode == MotionTriggerMode::free)
+    {
+        motionActive = true;
+        motionTailElapsed = 0.0f;
+    }
+    else
+    {
+        motionActive = false;
+        levelTriggerArmed = true;
+        motionTailElapsed = 0.0f;
+        resetMotionToStart();
+    }
+}
+
+void MotionEngine::resetMotionToStart() noexcept
+{
+    orbitPhase = 0.0;
+    resetFieldState();
+}
+
+void MotionEngine::handleMidiNote (bool isNoteOn, int activeNoteCount) noexcept
+{
+    midiGateOpen = activeNoteCount > 0;
+    if (isNoteOn)
+    {
+        // Fire the global energy trigger envelope so energy-linked forces respond to MIDI too.
+        energyTriggerActive = true;
+        energyTriggerElapsed = 0.0f;
+
+        if (triggerMode == MotionTriggerMode::midi || triggerMode == MotionTriggerMode::levelAndMidi)
+        {
+            resetMotionToStart();
+            motionActive = true;
+            motionTailElapsed = 0.0f;
+        }
+    }
+}
+
 void MotionEngine::prepare(double rate)
 {
     inputLevelEnvelope = 0.0f;
@@ -83,6 +126,10 @@ void MotionEngine::prepare(double rate)
     energyTriggerElapsed = 0.0f;
     energyTriggerActive = false;
     energyArmed = true;
+    levelTriggerArmed = true;
+    midiGateOpen = false;
+    motionTailElapsed = 0.0f;
+    motionActive = (triggerMode == MotionTriggerMode::free);
 
     currentSampleRate=rate;
     setStep (1);
@@ -342,6 +389,56 @@ std::array<float,2> MotionEngine::detect(float absInput, bool meter)
         energyArmed = true;
     }
 
+    // Motion Trigger state machine (Level / MIDI / Level+MIDI)
+    const bool usesLevel = (triggerMode == MotionTriggerMode::level || triggerMode == MotionTriggerMode::levelAndMidi);
+    const bool usesMidi  = (triggerMode == MotionTriggerMode::midi  || triggerMode == MotionTriggerMode::levelAndMidi);
+
+    if (triggerMode == MotionTriggerMode::free)
+    {
+        motionActive = true;
+    }
+    else
+    {
+        const bool levelAbove = inputLevelEnvelope >= energyThresholdLinear;
+        if (usesLevel)
+        {
+            if (levelAbove)
+            {
+                if (levelTriggerArmed)
+                {
+                    resetMotionToStart();
+                    motionActive = true;
+                    motionTailElapsed = 0.0f;
+                    levelTriggerArmed = false;
+                }
+            }
+            else
+            {
+                levelTriggerArmed = true;
+            }
+        }
+
+        const bool gateHeld = (usesLevel && levelAbove) || (usesMidi && midiGateOpen);
+        if (motionActive)
+        {
+            if (gateHeld)
+            {
+                motionTailElapsed = 0.0f;
+            }
+            else
+            {
+                motionTailElapsed += static_cast<float> (1.0 / currentSampleRate);
+                const float tailLimit = std::max (0.02f, energyReleaseSeconds);
+                if (motionTailElapsed >= tailLimit)
+                {
+                    motionActive = false;
+                    motionTailElapsed = 0.0f;
+                    resetMotionToStart();
+                }
+            }
+        }
+    }
+
     return {inputLevelDb,energyEnvelope};
 }
 
@@ -393,7 +490,15 @@ MotionEngine::Frame MotionEngine::tick(int voiceIndex,MotionParameters params,fl
         axisZ = std::cos (c.direction * twoPi / 360);
         for (size_t i = 0; i < c.strength.size(); ++i)
             smooth (c.strength[i], targetControls.strength[i]);
+        c.useForceAxisOverrides = targetControls.useForceAxisOverrides;
+        if (c.useForceAxisOverrides)
+        {
+            for (size_t s = 0; s < automatedForceSlots; ++s)
+                for (size_t a = 0; a < 3; ++a)
+                    smooth (c.forceAxes[s][a], targetControls.forceAxes[s][a]);
+        }
     }
+    const bool parked = ! motionActive && ! frozen;
     const double angle = orbitPhase
                        + azimuthOffset * (twoPi / 360.0)
                        + voice.phaseOffsetRadians;
@@ -408,10 +513,22 @@ MotionEngine::Frame MotionEngine::tick(int voiceIndex,MotionParameters params,fl
             + static_cast<double> (voice.spreadOffset[2])
     };
     const std::array<double, 3> baseVelocity {
-        static_cast<double> (radius) * cosAngle * omega,
+        parked ? 0.0 : static_cast<double> (radius) * cosAngle * omega,
         0.0,
-        -static_cast<double> (radius) * sinAngle * omega
+        parked ? 0.0 : -static_cast<double> (radius) * sinAngle * omega
     };
+
+    if (parked)
+    {
+        for (size_t index = 0; index < 3; ++index)
+        {
+            state.position[index] = static_cast<float> (basePosition[index]);
+            state.velocity[index] = 0.0f;
+        }
+        state.levelGain = voice.levelGain;
+        state.timeOffsetSamples = voice.timeOffsetSamples;
+        return state;
+    }
 
     std::array<double, 3> randomPosition {};
     std::array<double, 3> randomVelocity {};
@@ -485,9 +602,17 @@ MotionEngine::Frame MotionEngine::tick(int voiceIndex,MotionParameters params,fl
         const float energyGain = weight * c.strength[(size_t) modifierIndex]
                                * ((1.0f - fieldEnergy) + fieldEnergy * energyValue);
 
-        fieldDrift[0] += static_cast<double> (lerpParameter (runtime.current.velocityX, runtime.target.velocityX)) * energyGain;
-        fieldDrift[1] += static_cast<double> (lerpParameter (runtime.current.velocityY, runtime.target.velocityY)) * energyGain;
-        fieldDrift[2] += static_cast<double> (lerpParameter (runtime.current.velocityZ, runtime.target.velocityZ)) * energyGain;
+        const bool useAxis = c.useForceAxisOverrides && modifierIndex < automatedForceSlots;
+        const float vx = useAxis ? c.forceAxes[(size_t) modifierIndex][0]
+                                 : lerpParameter (runtime.current.velocityX, runtime.target.velocityX);
+        const float vy = useAxis ? c.forceAxes[(size_t) modifierIndex][1]
+                                 : lerpParameter (runtime.current.velocityY, runtime.target.velocityY);
+        const float vz = useAxis ? c.forceAxes[(size_t) modifierIndex][2]
+                                 : lerpParameter (runtime.current.velocityZ, runtime.target.velocityZ);
+
+        fieldDrift[0] += static_cast<double> (vx) * energyGain;
+        fieldDrift[1] += static_cast<double> (vy) * energyGain;
+        fieldDrift[2] += static_cast<double> (vz) * energyGain;
     }
 
     const std::array<double, 3> totalVelocityBefore {
@@ -525,8 +650,11 @@ MotionEngine::Frame MotionEngine::tick(int voiceIndex,MotionParameters params,fl
             }
             case orbitalis::ModifierType::vortex:
             {
-                const float centerXField = lerpParameter (runtime.current.vortexCenterX, runtime.target.vortexCenterX);
-                const float centerZField = lerpParameter (runtime.current.vortexCenterZ, runtime.target.vortexCenterZ);
+                const bool useAxis = c.useForceAxisOverrides && modifierIndex < automatedForceSlots;
+                const float centerXField = useAxis ? limit (-20.0f, 20.0f, c.forceAxes[(size_t) modifierIndex][0])
+                                                   : lerpParameter (runtime.current.vortexCenterX, runtime.target.vortexCenterX);
+                const float centerZField = useAxis ? limit (-20.0f, 20.0f, c.forceAxes[(size_t) modifierIndex][2])
+                                                   : lerpParameter (runtime.current.vortexCenterZ, runtime.target.vortexCenterZ);
                 const float radiusField = std::max (0.01f, lerpParameter (runtime.current.vortexRadius, runtime.target.vortexRadius));
                 // Scale the force once via grip, keeping the target angular rate stable.
                 const float spin = lerpParameter (runtime.current.vortexSpin, runtime.target.vortexSpin);
@@ -563,9 +691,13 @@ MotionEngine::Frame MotionEngine::tick(int voiceIndex,MotionParameters params,fl
             }
             case orbitalis::ModifierType::tether:
             {
-                const float anchorX = lerpParameter (runtime.current.tetherAnchorX, runtime.target.tetherAnchorX);
-                const float anchorY = lerpParameter (runtime.current.tetherAnchorY, runtime.target.tetherAnchorY);
-                const float anchorZ = lerpParameter (runtime.current.tetherAnchorZ, runtime.target.tetherAnchorZ);
+                const bool useAxis = c.useForceAxisOverrides && modifierIndex < automatedForceSlots;
+                const float anchorX = useAxis ? limit (-20.0f, 20.0f, c.forceAxes[(size_t) modifierIndex][0])
+                                              : lerpParameter (runtime.current.tetherAnchorX, runtime.target.tetherAnchorX);
+                const float anchorY = useAxis ? limit (-20.0f, 20.0f, c.forceAxes[(size_t) modifierIndex][1])
+                                              : lerpParameter (runtime.current.tetherAnchorY, runtime.target.tetherAnchorY);
+                const float anchorZ = useAxis ? limit (-20.0f, 20.0f, c.forceAxes[(size_t) modifierIndex][2])
+                                              : lerpParameter (runtime.current.tetherAnchorZ, runtime.target.tetherAnchorZ);
                 const float stiffness = lerpParameter (runtime.current.tetherStiffness, runtime.target.tetherStiffness) * energyGain;
                 const float damping = lerpParameter (runtime.current.tetherDamping, runtime.target.tetherDamping) * energyGain;
 

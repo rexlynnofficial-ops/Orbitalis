@@ -99,9 +99,11 @@ inline void drawGearIcon (Graphics& g, Rectangle<float> area, Colour colour)
 
 struct Encoder final : Slider
 {
-    String caption, unit;
+    String caption, unit, midiBadge;
     int decimals = 2;
     float modulation = 0.0f;
+    bool learningMidi = false;
+    std::function<void()> onRightClick;
     std::unique_ptr<SliderParameterAttachment> binding;
 
     Encoder()
@@ -110,6 +112,16 @@ struct Encoder final : Slider
         setTextBoxStyle (NoTextBox, false, 0, 0);
         setRotaryParameters (1.25f * MathConstants<float>::pi, 2.75f * MathConstants<float>::pi, true);
         setScrollWheelEnabled (false);
+    }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && onRightClick)
+        {
+            onRightClick();
+            return;
+        }
+        Slider::mouseDown (e);
     }
 
     void bind (RangedAudioParameter& p)
@@ -125,6 +137,16 @@ struct Encoder final : Slider
         if (std::abs (value - modulation) > 0.003f)
         {
             modulation = value;
+            repaint();
+        }
+    }
+
+    void setMidiStatus (const String& badge, bool learning)
+    {
+        if (midiBadge != badge || learningMidi != learning)
+        {
+            midiBadge = badge;
+            learningMidi = learning;
             repaint();
         }
     }
@@ -310,6 +332,26 @@ struct Skin final : LookAndFeel_V4
         const double readout = std::abs (e.getValue()) < 0.5 * std::pow (10.0, -e.decimals) ? 0.0 : e.getValue();
         text (g, String (readout, e.decimals) + e.unit, 2, wellY, w - 4, wellH,
               t.digits, compact ? 11.0f : 12.0f, true);
+
+        // Subtle MIDI Learn / CC Badge overlay
+        if (e.learningMidi)
+        {
+            const Rectangle<float> pill (float (w) * 0.5f - 24.0f, float (captionH) + 2.0f, 48.0f, 14.0f);
+            g.setColour (rgb (0xef4444).withAlpha (0.94f));
+            g.fillRoundedRectangle (pill, 4.0f);
+            text (g, "LEARN", roundToInt (pill.getX()), roundToInt (pill.getY()),
+                  roundToInt (pill.getWidth()), roundToInt (pill.getHeight()), Colours::white, 9.2f, true);
+        }
+        else if (e.midiBadge.isNotEmpty())
+        {
+            const Rectangle<float> pill (float (w - 30), float (captionH) + 1.0f, 28.0f, 12.0f);
+            g.setColour (rgb (0x0f1722).withAlpha (0.86f));
+            g.fillRoundedRectangle (pill, 3.0f);
+            g.setColour (t.mod.withAlpha (0.75f));
+            g.drawRoundedRectangle (pill, 3.0f, 0.8f);
+            text (g, e.midiBadge, roundToInt (pill.getX()), roundToInt (pill.getY()),
+                  roundToInt (pill.getWidth()), roundToInt (pill.getHeight()), t.mod, 8.2f, true);
+        }
     }
 };
 }

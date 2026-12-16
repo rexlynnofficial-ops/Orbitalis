@@ -21,14 +21,31 @@ public:
     };
 
 
+    enum class MotionTriggerMode : int
+    {
+        free = 0,
+        level = 1,
+        midi = 2,
+        levelAndMidi = 3
+    };
+
+    static constexpr int automatedForceSlots = 8;
+
     struct Frame : MotionState { float timeOffsetSamples = 0, levelGain = 1; };
     struct Controls
     {
         float range = 0, direction = 0, focus = 0, drag = 0, speed = 0;
         std::array<float, maxModifiers> strength {};
+        bool useForceAxisOverrides = false;
+        std::array<std::array<float, 3>, automatedForceSlots> forceAxes {};
         Controls() { strength.fill (1); }
     };
     void setControls (const Controls& controls, bool initialise = false) noexcept;
+    void setMotionTriggerMode (MotionTriggerMode mode) noexcept;
+    MotionTriggerMode getMotionTriggerMode() const noexcept { return triggerMode; }
+    void handleMidiNote (bool isNoteOn, int activeNoteCount) noexcept;
+    void resetMotionToStart() noexcept;
+    bool isMotionActive() const noexcept { return motionActive; }
     void prepare(double rate);
     void resetFieldState() noexcept;
     void updateVoiceOffsets(int count,float spread,float orbitSpread,float timeSpreadMs,float levelSpreadDb,bool split);
@@ -45,6 +62,11 @@ public:
     std::array<float,2> detect(float absInput, bool meter = true);
 private:
     Controls currentControls, targetControls;
+    MotionTriggerMode triggerMode = MotionTriggerMode::free;
+    bool motionActive = true;
+    bool levelTriggerArmed = true;
+    bool midiGateOpen = false;
+    float motionTailElapsed = 0.0f;
     float rangeMix = 0, speedMix = 0;
     double axisX = 0, axisZ = 1;
     float inputLevelEnvelope = 0.0f;

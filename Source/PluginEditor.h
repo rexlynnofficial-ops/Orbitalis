@@ -41,6 +41,7 @@ private:
         explicit StageViewport (Observatory& o) : owner (o) { setOpaque (true); }
         void paint (juce::Graphics& g) override { owner.paintStageAndMeters (g); }
         void mouseDown (const juce::MouseEvent& e) override { owner.stageMouseDown (e); }
+        void mouseMove (const juce::MouseEvent& e) override { owner.stageMouseMove (e); }
         void mouseDrag (const juce::MouseEvent& e) override { owner.stageMouseDrag (e); }
         void mouseUp (const juce::MouseEvent& e) override { owner.stageMouseUp (e); }
         void mouseDoubleClick (const juce::MouseEvent& e) override { owner.stageMouseDoubleClick (e); }
@@ -102,19 +103,31 @@ private:
     // Bottom console controls (LIVE Motion Deck)
     std::array<Button, 5> addBtns;
     Button appendBtn, fieldAutoBtn, backBtn, forwardBtn;
+    Button motionTriggerBtn;
     std::array<Button, 2> energyModeBtns;
     std::array<orbitalis::ui::Encoder, 16> knobs;
     std::array<orbitalis::ui::Encoder, 8> force;
+    std::array<int, 16> knobParamIndices {};
 
     // Bottom console controls (POOL Deck placeholder for Phase 3)
     Button backToLiveBtn;
 
     std::unique_ptr<juce::ButtonParameterAttachment> freezeBinding;
-    std::unique_ptr<juce::ParameterAttachment> voicesAttachment, inputAttachment, energyAttachment;
+    std::unique_ptr<juce::ParameterAttachment> voicesAttachment, inputAttachment, energyAttachment, motionTriggerAttachment;
+    int motionTriggerIndex = 0;
+    std::uint32_t lastMidiMapRevision = 0xffffffffu;
+    int lastMidiLearnParam = -2;
 
     Param& param (const juce::String&);
     void setEngineDeck (bool pool);
     void setVoiceCountFromUi (int newCount);
+    void showKnobMidiMenu (int paramIndex, orbitalis::ui::Encoder& enc);
+    void refreshKnobMidiBadges();
+    void syncAutomatedForceAxesFromProcessor();
+    int forceFieldToAxis (orbitalis::ModifierType type, int fieldIndex) const noexcept;
+    void beginForceAxisGesture (int slot, int axis);
+    void setForceAxisValue (int slot, int axis, float value);
+    void endForceAxisGesture (int slot, int axis);
 
     // Preset operations
     void loadFactoryPreset (int index);
@@ -135,19 +148,29 @@ private:
 
     // Stage interactions (in StageViewport local coordinates: 0..1348, 0..500)
     void stageMouseDown (const juce::MouseEvent&);
+    void stageMouseMove (const juce::MouseEvent&);
     void stageMouseDrag (const juce::MouseEvent&);
     void stageMouseUp (const juce::MouseEvent&);
     void stageMouseDoubleClick (const juce::MouseEvent&);
     void stageMouseWheel (const juce::MouseEvent&, const juce::MouseWheelDetails&);
+    int hitTestStageHandle (Point p) const;
 
     float range = 10.0f;
     float yaw = 0.62f, pitch = 0.47f, oldYaw = 0.0f, oldPitch = 0.0f;
     bool dome = false;
     int drag = -1;
+    int hoveredHandle = -1;
+    bool draggingElevation = false;
+    float dragStartY = 0.0f;
+    float dragStartMouseY = 0.0f;
+    float dragPlaneY = 0.0f;
 
     Point project (float x, float z, float y = 0.0f) const;
+    Point unprojectToPlaneY (Point screenPt, float planeY) const;
+    float elevationPerPixel() const;
     float depthFactor (float x, float y, float z) const;
     Point handle (int) const;
+    Point radiusHandlePoint() const;
 
     // Compact directional trails (16 frames for P1, 8 frames for swarm)
     static constexpr size_t maxPrimaryTrail = 16;

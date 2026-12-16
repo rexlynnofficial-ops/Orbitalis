@@ -108,4 +108,56 @@ int main()
         m.enabled = false;
         check (simulate (m, 1, 2048).position == origin, "bypass");
     }
+
+    // Phase 2: Level Trigger & MIDI Trigger Motion Engine tests
+    {
+        MotionEngine eng;
+        eng.prepare (48000);
+        eng.configureEnergy (0, -24.0f, 0.005f, 0.05f); // 50 ms release
+        eng.updateVoiceOffsets (1, 0, 0, 0, 0, false);
+
+        // Level mode starts armed & parked at start position
+        eng.setMotionTriggerMode (MotionEngine::MotionTriggerMode::level);
+        check (! eng.isMotionActive(), "level trigger starts parked");
+        for (int i = 0; i < 480; ++i) eng.detect (0.0f, false);
+        check (! eng.isMotionActive(), "level trigger stays parked on silence");
+
+        // Audio hit crosses -24 dBFS -> launches motion
+        for (int i = 0; i < 200; ++i) eng.detect (0.5f, false);
+        check (eng.isMotionActive(), "level trigger launches on audio above threshold");
+
+        // Silence for detector release (~62ms) + 50ms motion release tail -> re-arms and parks
+        for (int i = 0; i < 7200; ++i) eng.detect (0.0f, false);
+        check (! eng.isMotionActive(), "level trigger re-parks after release tail");
+
+        // MIDI mode starts parked, launches on Note-On, stays active while held, re-parks after Note-Off + tail
+        eng.setMotionTriggerMode (MotionEngine::MotionTriggerMode::midi);
+        check (! eng.isMotionActive(), "midi trigger starts parked");
+        eng.handleMidiNote (true, 1);
+        check (eng.isMotionActive(), "midi note-on launches motion");
+        for (int i = 0; i < 4800; ++i) eng.detect (0.0f, false);
+        check (eng.isMotionActive(), "midi held gate keeps motion active");
+        eng.handleMidiNote (false, 0);
+        for (int i = 0; i < 4800; ++i) eng.detect (0.0f, false);
+        check (! eng.isMotionActive(), "midi note-off re-parks after tail");
+
+        // Force Axis Automation Override test
+        MotionEngine autoEng;
+        autoEng.prepare (48000);
+        autoEng.updateVoiceOffsets (1, 0, 0, 0, 0, false);
+        MotionStack s;
+        s.addModifier (ModifierType::wind);
+        s.modifiers[0].velocityX = 0.0f;
+        autoEng.applyModifierStackSnapshot (s);
+        MotionEngine::Controls ac;
+        ac.useForceAxisOverrides = true;
+        ac.forceAxes[0] = { 12.0f, 0.0f, 0.0f };
+        autoEng.setControls (ac, true);
+        MotionEngine::MotionParameters bp;
+        bp.orbitRate = 0.0f;
+        bp.radius = 0.0f;
+        MotionEngine::Frame af;
+        for (int i = 0; i < 1000; ++i) af = autoEng.tick (0, bp, 1.0f, 1.0f, false);
+        check (af.position[0] > 0.2f && std::abs (af.velocity[0] - 12.0f) < 0.05f, "force axis automation override");
+    }
 }

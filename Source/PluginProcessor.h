@@ -26,7 +26,7 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "Orbitalis"; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override;
@@ -77,14 +77,45 @@ public:
         float energyEnvelope = 0.0f;
         int outputFormat = orbitalis::defaultOutputFormatIndex;
         int particleCount = 1;
+        bool motionActive = true;
+        bool midiActive = false;
         std::array<std::array<float, 3>, orbitalis::maxParticles> particlePositions {};
     };
 
     static const juce::StringArray& factoryNames();
     void loadFactory (int index);
     static constexpr int fieldCount = 5 + orbitalis::maxModifiers;
+    static constexpr int automatedForceSlots = orbitalis::MotionEngine::automatedForceSlots;
+    static constexpr int numMidiCcs = 128;
+
     juce::AudioParameterFloat& fieldParameter (int i) const { return *fieldParams[(size_t) i]; }
+    juce::AudioParameterFloat* forceAxisParameter (int slot, int axis) const noexcept
+    {
+        if (slot < 0 || slot >= automatedForceSlots || axis < 0 || axis >= 3)
+            return nullptr;
+        return forceAxisParams[(size_t) slot][(size_t) axis];
+    }
+    void syncForceAxesFromStack (const orbitalis::MotionStack& stack);
+
+    // MIDI configuration & lock-free CC mapping / MIDI Learn
+    void setMidiChannel (int ch) noexcept { midiChannel.store (juce::jlimit (0, 16, ch), std::memory_order_relaxed); }
+    int getMidiChannel() const noexcept { return midiChannel.load (std::memory_order_relaxed); }
+
+    void startMidiLearn (int paramIndex) noexcept { midiLearnParamIndex.store (paramIndex, std::memory_order_release); }
+    void cancelMidiLearn() noexcept { midiLearnParamIndex.store (-1, std::memory_order_release); }
+    int getMidiLearnParamIndex() const noexcept { return midiLearnParamIndex.load (std::memory_order_acquire); }
+
+    void setMidiCcMapping (int cc, int paramIndex) noexcept;
+    void clearMidiCcForParam (int paramIndex) noexcept;
+    void clearAllMidiMappings() noexcept;
+    void applyStandardMidiCcMappings();
+    int getMidiCcForParam (int paramIndex) const noexcept;
+    int findParameterIndexById (const juce::String& paramId) const;
+    std::uint32_t getMidiMapRevision() const noexcept { return midiMapRevision.load (std::memory_order_acquire); }
+    void flushMidiCcToHost();
+
     void requestResetFieldState() noexcept { resetRequested.store(true); }
+    void requestManualTrigger() noexcept { manualTriggerRequested.store(true); }
     void setMotionFrozen(bool value) { freeze->setValueNotifyingHost(value?1.f:0.f); }
     VisualState getVisualState() const noexcept;
 
@@ -92,12 +123,22 @@ private:
     using MotionParameters=orbitalis::MotionEngine::MotionParameters;
     using MotionState=orbitalis::MotionEngine::MotionState;
     std::array<juce::AudioParameterFloat*, fieldCount> fieldParams {};
+    std::array<std::array<juce::AudioParameterFloat*, 3>, automatedForceSlots> forceAxisParams {};
     orbitalis::MotionEngine::Controls readControls() const;
     orbitalis::MotionEngine motion;
     orbitalis::AcousticProcessor acoustic;
     std::atomic<int> dopplerQuality { 1 };
+    std::atomic<int> midiChannel { 0 };
+    std::atomic<int> midiLearnParamIndex { -1 };
+    std::atomic<std::uint32_t> midiMapRevision { 0 };
+    std::array<std::atomic<int>, numMidiCcs> ccToParam {};
+    std::array<std::atomic<float>, numMidiCcs> pendingCcNotify {};
+    std::atomic<bool> hasPendingCcNotify { false };
+    int activeMidiNotes = 0;
     std::atomic<bool> resetRequested {false};
+    std::atomic<bool> manualTriggerRequested {false};
     juce::AudioParameterChoice* inputMode=nullptr;
+    juce::AudioParameterChoice* motionTriggerParameter=nullptr;
     juce::AudioParameterBool* freeze=nullptr;
     class ModifierStackMailbox
     {
@@ -135,6 +176,8 @@ private:
         std::atomic<float> energyEnvelope { 0.0f };
         std::atomic<int> outputFormat { orbitalis::defaultOutputFormatIndex };
         std::atomic<int> particleCount { 1 };
+        std::atomic<bool> motionActive { true };
+        std::atomic<bool> midiActive { false };
         std::array<std::atomic<float>, orbitalis::maxParticles> particleX {};
         std::array<std::atomic<float>, orbitalis::maxParticles> particleY {};
         std::array<std::atomic<float>, orbitalis::maxParticles> particleZ {};
