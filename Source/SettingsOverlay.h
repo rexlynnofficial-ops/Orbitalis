@@ -37,14 +37,14 @@ public:
             };
         }
 
-        // Grid density buttons
+        // Grid density buttons + Particle IDs toggle
         const char* gridLabels[] { "Low", "Medium", "High" };
         for (int i = 0; i < 3; ++i)
         {
             auto& b = gridButtons[size_t (i)];
             addAndMakeVisible (b);
             b.setButtonText (gridLabels[i]);
-            b.setBounds (24 + i * 136, 134, 128, 24);
+            b.setBounds (24 + i * 94, 134, 88, 24);
             b.onClick = [this, i]
             {
                 settings.gridDensity = i;
@@ -52,6 +52,17 @@ public:
                 notify();
             };
         }
+
+        addAndMakeVisible (particleLabelsBtn);
+        particleLabelsBtn.setButtonText ("Particle IDs");
+        particleLabelsBtn.setBounds (312, 134, 112, 24);
+        particleLabelsBtn.setTooltip ("Show P1, P2... index labels beside particles on the stage");
+        particleLabelsBtn.onClick = [this]
+        {
+            settings.showParticleLabels = ! settings.showParticleLabels;
+            refreshStates();
+            notify();
+        };
 
         // Doppler interpolation quality buttons
         const char* dopplerLabels[] { "Linear (Fast)", "Cubic 4-Tap", "Lagrange 6-Tap HQ" };
@@ -181,7 +192,7 @@ public:
         };
 
         section ("INTERFACE THEME", 54);
-        section ("CANVAS GRID DENSITY", 114);
+        section ("CANVAS GRID & VIEW OPTIONS", 114);
         section ("DOPPLER INTERPOLATION PRECISION", 174);
         section ("PARTICLE & CHANNEL COLOURS", 230);
 
@@ -216,7 +227,7 @@ private:
     std::array<TextButton, 3> gridButtons;
     std::array<TextButton, 3> dopplerButtons;
     std::array<TextButton, 6> primaryButtons, swarmButtons, bedButtons, heightButtons;
-    TextButton resetColoursBtn, midiChannelBtn, midiStdMapBtn, midiClearBtn;
+    TextButton resetColoursBtn, midiChannelBtn, midiStdMapBtn, midiClearBtn, particleLabelsBtn;
 
     void refreshStates()
     {
@@ -227,6 +238,7 @@ private:
             gridButtons[size_t (i)].setToggleState (settings.gridDensity == i, dontSendNotification);
             dopplerButtons[size_t (i)].setToggleState (settings.dopplerQuality == i, dontSendNotification);
         }
+        particleLabelsBtn.setToggleState (settings.showParticleLabels, dontSendNotification);
 
         auto syncSwatches = [] (std::array<TextButton, 6>& row, juce::uint32 currentArgb)
         {

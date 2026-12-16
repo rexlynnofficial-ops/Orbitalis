@@ -10,7 +10,8 @@ struct UserSettings
     int theme = 0;            // 0=Titanium, 1=Silver CNC, 2=Graphite, 3=Champagne
     int gridDensity = 1;      // 0=Low, 1=Medium, 2=High
     int dopplerQuality = 1;   // 0=Linear, 1=Cubic (4-tap), 2=HQ (6-tap)
-    int midiChannel = 0;      // 0=Omni, 1..16 (Phase 2)
+    int midiChannel = 0;      // 0=Omni, 1..16 (MIDI CC Learn)
+    bool showParticleLabels = false;
 
     // 0 means use the built-in high-contrast palette for the active theme.
     juce::uint32 primaryParticleArgb = 0;
@@ -36,6 +37,7 @@ struct UserSettings
         s.gridDensity = juce::jlimit (0, 2, props.getIntValue ("gridDensity", 1));
         s.dopplerQuality = juce::jlimit (0, 2, props.getIntValue ("dopplerQuality", 1));
         s.midiChannel = juce::jlimit (0, 16, props.getIntValue ("midiChannel", 0));
+        s.showParticleLabels = props.getBoolValue ("showParticleLabels", false);
         s.primaryParticleArgb = static_cast<juce::uint32> (props.getValue ("primaryParticleArgb", "0").getHexValue32());
         s.swarmParticleArgb = static_cast<juce::uint32> (props.getValue ("swarmParticleArgb", "0").getHexValue32());
         s.bedSpeakerArgb = static_cast<juce::uint32> (props.getValue ("bedSpeakerArgb", "0").getHexValue32());
@@ -50,6 +52,7 @@ struct UserSettings
         props.setValue ("gridDensity", gridDensity);
         props.setValue ("dopplerQuality", dopplerQuality);
         props.setValue ("midiChannel", midiChannel);
+        props.setValue ("showParticleLabels", showParticleLabels);
         props.setValue ("primaryParticleArgb", juce::String::toHexString (static_cast<int> (primaryParticleArgb)));
         props.setValue ("swarmParticleArgb", juce::String::toHexString (static_cast<int> (swarmParticleArgb)));
         props.setValue ("bedSpeakerArgb", juce::String::toHexString (static_cast<int> (bedSpeakerArgb)));

@@ -171,7 +171,7 @@ OrbitalisAudioProcessor::OrbitalisAudioProcessor()
         juce::AudioParameterFloatAttributes().withLabel ("ms")));
 
     addParameter(inputMode=new juce::AudioParameterChoice(juce::ParameterID{"inputMode",1},"Input Mode",juce::StringArray{"Mono (Ch 1)", "L+R Sum", "L/R Split"},0));
-    addParameter(motionTriggerParameter=new juce::AudioParameterChoice(juce::ParameterID{"motionTrigger",1},"Motion Trigger",juce::StringArray{"Free", "Level", "MIDI", "Lvl+MIDI"},0));
+    addParameter(motionTriggerParameter=new juce::AudioParameterChoice(juce::ParameterID{"motionTrigger",1},"Motion Trigger",juce::StringArray{"Free", "Level"},0));
     addParameter(freeze=new juce::AudioParameterBool(juce::ParameterID{"freeze",1},"Freeze",false));
     const auto addField = [this] (int i, juce::String id, juce::String name,
                                   float low, float high, float initial, juce::String unit)
@@ -947,7 +947,7 @@ bool OrbitalisAudioProcessor::loadStateXml (const juce::XmlElement& stateRef)
         inputMode->convertTo0to1 (static_cast<float> (juce::jlimit (0, 2, storedMode))));
     const int storedTrigger = state->getIntAttribute ("motionTrigger", 0);
     motionTriggerParameter->setValueNotifyingHost (
-        motionTriggerParameter->convertTo0to1 (static_cast<float> (juce::jlimit (0, 3, storedTrigger))));
+        motionTriggerParameter->convertTo0to1 (static_cast<float> (juce::jlimit (0, 1, storedTrigger))));
     const auto restore = [&] (juce::AudioParameterFloat* parameter, const char* attribute)
     {
         if (! state->hasAttribute (attribute))

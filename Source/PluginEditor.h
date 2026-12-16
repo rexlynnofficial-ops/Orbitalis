@@ -33,8 +33,13 @@ private:
     using Point = juce::Point<float>;
     using Param = juce::RangedAudioParameter;
 
-    // Dedicated opaque sub-components isolate 30 Hz animations from the static
-    // brushed-metal faceplate, eliminating 100% scale flicker and reducing CPU.
+    enum class Camera3DMode : int
+    {
+        free = 0,
+        elevation = 1,
+        plan = 2
+    };
+
     class StageViewport final : public juce::Component
     {
     public:
@@ -62,7 +67,7 @@ private:
     class FloatingVoicesHud final : public juce::Component
     {
     public:
-        FloatingVoicesHud (Observatory& o);
+        explicit FloatingVoicesHud (Observatory& o);
         void paint (juce::Graphics& g) override;
         void mouseDown (const juce::MouseEvent& e) override;
         void mouseDrag (const juce::MouseEvent& e) override;
@@ -85,32 +90,38 @@ private:
     EnvScopeView envScopeView;
     FloatingVoicesHud voicesHud;
 
+    // Offscreen caches for < 1.5 ms flicker-free rendering across all UI scales
+    juce::Image faceplateCache;
+    bool faceplateDirty = true;
+    juce::Image stageBgCache;
+    bool stageBgDirty = true;
+    int envScopeTick = 0;
+    int envActiveHold = 0;
+
     // State
     int currentPresetFlatIndex = -1;
     juce::String currentPresetName { "Init Orbit" };
     juce::File currentUserPresetFile;
     int voiceCount = 1;
     int firstSlot = 0;
-    bool poolDeckActive = false;
 
-    // Top bar controls
+    // Top bar controls (pure real-time spatial FX)
     Button zoomBtn, prevBtn, presetBtn, nextBtn, savePresetBtn;
     std::array<Button, 2> viewBtns;     // 2D, 3D
-    std::array<Button, 2> engineBtns;   // LIVE, POOL
     std::array<Button, 3> inputBtns;    // CH1, SUM, SPLIT
     Button zeroBtn, freezeBtn, settingsBtn;
 
-    // Bottom console controls (LIVE Motion Deck)
+    // 3D viewport camera angle mode buttons (floating inside stageView when in 3D mode)
+    std::array<Button, 3> camModeBtns;  // FREE, ELEV, PLAN
+
+    // Bottom console controls
     std::array<Button, 5> addBtns;
     Button appendBtn, fieldAutoBtn, backBtn, forwardBtn;
     Button motionTriggerBtn;
-    std::array<Button, 2> energyModeBtns;
+    std::array<Button, 2> energyModeBtns; // TRIG, FOLLOW
     std::array<orbitalis::ui::Encoder, 16> knobs;
     std::array<orbitalis::ui::Encoder, 8> force;
     std::array<int, 16> knobParamIndices {};
-
-    // Bottom console controls (POOL Deck placeholder for Phase 3)
-    Button backToLiveBtn;
 
     std::unique_ptr<juce::ButtonParameterAttachment> freezeBinding;
     std::unique_ptr<juce::ParameterAttachment> voicesAttachment, inputAttachment, energyAttachment, motionTriggerAttachment;
@@ -119,7 +130,9 @@ private:
     int lastMidiLearnParam = -2;
 
     Param& param (const juce::String&);
-    void setEngineDeck (bool pool);
+    void invalidateFaceplate() { faceplateDirty = true; repaint(); }
+    void invalidateStageBg() { stageBgDirty = true; stageView.repaint(); }
+    void set3DCameraMode (Camera3DMode mode);
     void setVoiceCountFromUi (int newCount);
     void showKnobMidiMenu (int paramIndex, orbitalis::ui::Encoder& enc);
     void refreshKnobMidiBadges();
@@ -142,7 +155,10 @@ private:
     void openSettingsOverlay();
 
     void timerCallback() override;
+    void paintFaceplateContent (juce::Graphics&);
+    void rebuildStageBgCache();
     void paintStageAndMeters (juce::Graphics&);
+    void drawStageStaticBg (juce::Graphics&);
     void drawStage (juce::Graphics&);
     void drawMeters (juce::Graphics&);
     void drawConsole (juce::Graphics&);
@@ -159,14 +175,18 @@ private:
 
     float range = 10.0f;
     float yaw = 0.62f, pitch = 0.47f, oldYaw = 0.0f, oldPitch = 0.0f;
+    float savedFreeYaw = 0.62f, savedFreePitch = 0.47f;
     bool dome = false;
+    Camera3DMode camMode = Camera3DMode::free;
     int drag = -1;
     int hoveredHandle = -1;
     bool draggingElevation = false;
-    float dragStartY = 0.0f;
-    float dragStartMouseY = 0.0f;
+    float dragStartX = 0.0f, dragStartY = 0.0f, dragStartZ = 0.0f;
+    Point dragStartMouse {};
     float dragPlaneY = 0.0f;
 
+    float stageScale3D() const noexcept;
+    float stageFloorOffset3D() const noexcept;
     Point project (float x, float z, float y = 0.0f) const;
     Point unprojectToPlaneY (Point screenPt, float planeY) const;
     float elevationPerPixel() const;
@@ -174,11 +194,9 @@ private:
     Point handle (int) const;
     Point radiusHandlePoint() const;
 
-    // Compact directional trails (16 frames for P1, 8 frames for swarm)
-    static constexpr size_t maxPrimaryTrail = 16;
-    static constexpr size_t maxSwarmTrail = 8;
-    std::deque<std::array<float, 3>> primaryTrail;
-    std::array<std::deque<std::array<float, 3>>, orbitalis::maxParticles> swarmTrails;
+    // Equal compact directional trails for ALL active particles (12 frames)
+    static constexpr size_t maxParticleTrail = 12;
+    std::array<std::deque<std::array<float, 3>>, orbitalis::maxParticles> particleTrails;
 
     // Output meters (smoothed continuous level + peak hold + clip timer)
     std::array<float, 16> smoothLevels {};

@@ -105,6 +105,7 @@ struct Encoder final : Slider
     bool learningMidi = false;
     std::function<void()> onRightClick;
     std::unique_ptr<SliderParameterAttachment> binding;
+    std::unique_ptr<TextEditor> inlineEditor;
 
     Encoder()
     {
@@ -112,6 +113,70 @@ struct Encoder final : Slider
         setTextBoxStyle (NoTextBox, false, 0, 0);
         setRotaryParameters (1.25f * MathConstants<float>::pi, 2.75f * MathConstants<float>::pi, true);
         setScrollWheelEnabled (true);
+    }
+
+    Rectangle<int> readoutWellBounds() const noexcept
+    {
+        const int w = getWidth();
+        const int h = getHeight();
+        const bool compact = h < 92;
+        const int wellH = compact ? 16 : 19;
+        const int wellY = h - wellH - 1;
+        const int wellW = jmin (w - 4, compact ? 76 : 82);
+        return { (w - wellW) / 2, wellY, wellW, wellH };
+    }
+
+    void openInlineNumericEditor()
+    {
+        if (inlineEditor != nullptr)
+            return;
+
+        auto ed = std::make_unique<TextEditor>();
+        ed->setJustification (Justification::centred);
+        ed->setFont (font (getHeight() < 92 ? 11.0f : 12.0f, true));
+        ed->setInputRestrictions (16, "0123456789.-+");
+        ed->setBorder (BorderSize<int> (1));
+        ed->setIndents (2, 1);
+
+        const double cur = std::abs (getValue()) < 0.5 * std::pow (10.0, -decimals) ? 0.0 : getValue();
+        ed->setText (String (cur, decimals), false);
+        ed->setBounds (readoutWellBounds());
+
+        auto committed = std::make_shared<bool> (false);
+        auto finish = [safe = Component::SafePointer<Encoder> (this), committed] (bool applyValue)
+        {
+            if (*committed || ! safe || safe->inlineEditor == nullptr)
+                return;
+            *committed = true;
+            const auto raw = safe->inlineEditor->getText().trim();
+            MessageManager::callAsync ([safe, raw, applyValue]
+            {
+                if (! safe)
+                    return;
+                safe->inlineEditor.reset();
+                safe->repaint();
+                if (applyValue && raw.isNotEmpty())
+                {
+                    const double parsed = raw.getDoubleValue();
+                    if (std::isfinite (parsed))
+                    {
+                        const double clamped = jlimit (safe->getMinimum(), safe->getMaximum(), parsed);
+                        if (safe->onDragStart) safe->onDragStart();
+                        safe->setValue (clamped, sendNotificationSync);
+                        if (safe->onDragEnd) safe->onDragEnd();
+                    }
+                }
+            });
+        };
+
+        ed->onReturnKey = [finish] { finish (true); };
+        ed->onFocusLost = [finish] { finish (true); };
+        ed->onEscapeKey = [finish] { finish (false); };
+
+        inlineEditor = std::move (ed);
+        addAndMakeVisible (*inlineEditor);
+        inlineEditor->grabKeyboardFocus();
+        inlineEditor->selectAll();
     }
 
     void mouseDown (const MouseEvent& e) override
@@ -122,6 +187,16 @@ struct Encoder final : Slider
             return;
         }
         Slider::mouseDown (e);
+    }
+
+    void mouseDoubleClick (const MouseEvent& e) override
+    {
+        if (readoutWellBounds().expanded (2, 2).contains (e.getPosition()))
+        {
+            openInlineNumericEditor();
+            return;
+        }
+        Slider::mouseDoubleClick (e);
     }
 
     void bind (RangedAudioParameter& p)

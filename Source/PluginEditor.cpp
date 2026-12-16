@@ -106,7 +106,7 @@ namespace
     Colour tone (MT m)
     {
         // Cohesive warm amber/gold family for all Force Fields so they never clash
-        // with the pure solid blue particles or neutral slate speaker map.
+        // with the pure solid blue SpinTracer particles or neutral slate speakers.
         switch (m)
         {
             case MT::vortex:     return rgb (0xf5a524);
@@ -178,16 +178,13 @@ void Observatory::FloatingVoicesHud::paint (Graphics& g)
     const auto b = getLocalBounds().toFloat().reduced (0.5f);
     const auto accent = owner.settings.primaryParticleColour();
 
-    // Frosted dark glass pill
     g.setColour (rgb (0x0c1118).withAlpha (0.86f));
     g.fillRoundedRectangle (b, 15.0f);
     g.setColour (isMouseOverOrDragging() ? accent.withAlpha (0.85f) : rgb (0x364454).withAlpha (0.85f));
     g.drawRoundedRectangle (b, 15.0f, 1.2f);
 
-    // Label
     text (g, "VOICES", 10, 0, 50, getHeight(), rgb (0x9bb0c4), 10.2f, true, Justification::centredLeft);
 
-    // Minus button
     const bool canLess = count > 1;
     const bool canMore = count < orbitalis::maxParticles;
     g.setColour (rgb (0x18212d));
@@ -196,8 +193,6 @@ void Observatory::FloatingVoicesHud::paint (Graphics& g)
 
     text (g, "-", 62, 4, 20, 22, canLess ? Colours::white : rgb (0x4c5a69), 14.0f, true);
     text (g, "+", 112, 4, 20, 22, canMore ? Colours::white : rgb (0x4c5a69), 13.5f, true);
-
-    // Numeric readout
     text (g, String (count), 82, 0, 30, getHeight(), accent.brighter (0.25f), 13.5f, true);
 }
 
@@ -267,10 +262,40 @@ void Observatory::applySettings (const UserSettings& next, bool save)
     if (save)
         settings.save();
     sendLookAndFeelChange();
-    repaint();
-    stageView.repaint();
+    invalidateFaceplate();
+    invalidateStageBg();
     envScopeView.repaint();
     voicesHud.repaint();
+}
+
+void Observatory::set3DCameraMode (Camera3DMode mode)
+{
+    if (camMode == Camera3DMode::free && mode != Camera3DMode::free)
+    {
+        savedFreeYaw = yaw;
+        savedFreePitch = pitch;
+    }
+
+    camMode = mode;
+    if (camMode == Camera3DMode::free)
+    {
+        yaw = savedFreeYaw;
+        pitch = savedFreePitch;
+    }
+    else if (camMode == Camera3DMode::elevation)
+    {
+        pitch = 0.0f;
+    }
+    else if (camMode == Camera3DMode::plan)
+    {
+        yaw = 0.0f;
+        pitch = MathConstants<float>::halfPi;
+    }
+
+    for (int i = 0; i < 3; ++i)
+        camModeBtns[size_t (i)].setToggleState (int (camMode) == i, dontSendNotification);
+
+    invalidateStageBg();
 }
 
 int Observatory::forceFieldToAxis (orbitalis::ModifierType type, int fieldIndex) const noexcept
@@ -354,7 +379,7 @@ void Observatory::syncAutomatedForceAxesFromProcessor()
         }
     }
 
-    if (selectedChanged && ! poolDeckActive)
+    if (selectedChanged)
     {
         const ScopedValueSetter<bool> guard (updatingModifierControls, true);
         for (int i : { 0, 1, 2 })
@@ -378,7 +403,8 @@ void Observatory::showKnobMidiMenu (int paramIndex, Encoder& enc)
     if (mappedCc >= 0)
         menu.addItem (2, "Clear MIDI CC  (CC #" + String (mappedCc) + ")");
     menu.addSeparator();
-    menu.addItem (3, "Reset to Default");
+    menu.addItem (3, "Type Exact Value...");
+    menu.addItem (4, "Reset to Default");
 
     menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&enc),
         [safe = Component::SafePointer<Observatory> (this), paramIndex, isLearning, &enc] (int r)
@@ -397,6 +423,10 @@ void Observatory::showKnobMidiMenu (int paramIndex, Encoder& enc)
                 safe->refreshKnobMidiBadges();
             }
             else if (r == 3)
+            {
+                enc.openInlineNumericEditor();
+            }
+            else if (r == 4)
             {
                 if (enc.isDoubleClickReturnEnabled())
                     enc.setValue (enc.getDoubleClickReturnValue(), sendNotificationSync);
@@ -450,35 +480,6 @@ void Observatory::setVoiceCountFromUi (int newCount)
     voicesAttachment->setValueAsCompleteGesture (float (clamped));
 }
 
-void Observatory::setEngineDeck (bool pool)
-{
-    poolDeckActive = pool;
-    engineBtns[0].setToggleState (! pool, dontSendNotification);
-    engineBtns[1].setToggleState (pool, dontSendNotification);
-
-    for (auto& b : inputBtns)
-        b.setEnabled (! pool);
-
-    const bool showLive = ! pool;
-    for (auto& e : knobs)      e.setVisible (showLive);
-    for (auto& b : addBtns)    b.setVisible (showLive);
-    for (auto& b : energyModeBtns) b.setVisible (showLive);
-    motionTriggerBtn.setVisible (showLive);
-    appendBtn.setVisible (showLive);
-    fieldAutoBtn.setVisible (showLive);
-    backBtn.setVisible (showLive);
-    forwardBtn.setVisible (showLive);
-    envScopeView.setVisible (showLive);
-    backToLiveBtn.setVisible (pool);
-
-    if (showLive)
-        updateModifierControls();
-    else
-        for (auto& e : force) e.setVisible (false);
-
-    repaint (0, 556, 1360, 284);
-}
-
 void Observatory::loadFactoryPreset (int index)
 {
     const auto& names = audioProcessor.factoryNames();
@@ -492,8 +493,7 @@ void Observatory::loadFactoryPreset (int index)
     presetBtn.setButtonText (currentPresetName);
     selectedModifierIndex = -1;
     loadStackFromProcessor();
-    primaryTrail.clear();
-    for (auto& tr : swarmTrails) tr.clear();
+    for (auto& tr : particleTrails) tr.clear();
 }
 
 void Observatory::loadUserPresetFile (const File& file)
@@ -512,8 +512,7 @@ void Observatory::loadUserPresetFile (const File& file)
 
     selectedModifierIndex = -1;
     loadStackFromProcessor();
-    primaryTrail.clear();
-    for (auto& tr : swarmTrails) tr.clear();
+    for (auto& tr : particleTrails) tr.clear();
 }
 
 void Observatory::stepPreset (int delta)
@@ -708,7 +707,6 @@ void Observatory::showFieldPresetMenu()
             }
             else if (result >= 100 && result < 104)
             {
-                // Replace entire UFI stack cleanly with standalone factory field preset
                 safe->workingStack = orbitalis::MotionStack {};
                 if (safe->workingStack.appendPreset (result - 100))
                     safe->selectedModifierIndex = 0;
@@ -767,8 +765,8 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
         b.onClick = std::move (click);
     };
 
-    // --- Top Bar (y = 0..44) ---
-    makeBtn (zoomBtn, "100%", 236, 12, 48, 20, [this]
+    // --- Top Bar (y = 0..44) — Pure Spatial Motion Effect ---
+    makeBtn (zoomBtn, "100%", 244, 12, 50, 20, [this]
     {
         showChoices (zoomBtn, { "75%", "85%", "100%", "115%", "125%" }, [this] (int i)
         {
@@ -778,43 +776,39 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
         });
     });
 
-    makeBtn (prevBtn, String::fromUTF8 ("\xe2\x97\x80"), 306, 8, 26, 28, [this] { stepPreset (-1); });
-    makeBtn (presetBtn, currentPresetName, 334, 8, 214, 28, [this] { showPresetMenu(); });
+    makeBtn (prevBtn, String::fromUTF8 ("\xe2\x97\x80"), 320, 8, 26, 28, [this] { stepPreset (-1); });
+    makeBtn (presetBtn, currentPresetName, 348, 8, 240, 28, [this] { showPresetMenu(); });
     presetBtn.getProperties().set ("display", true);
-    makeBtn (nextBtn, String::fromUTF8 ("\xe2\x96\xb6"), 550, 8, 26, 28, [this] { stepPreset (1); });
-    makeBtn (savePresetBtn, "SAVE", 580, 10, 48, 24, [this] { promptSavePreset(); });
+    makeBtn (nextBtn, String::fromUTF8 ("\xe2\x96\xb6"), 590, 8, 26, 28, [this] { stepPreset (1); });
+    makeBtn (savePresetBtn, "SAVE", 622, 10, 52, 24, [this] { promptSavePreset(); });
 
-    // Pure 2D / 3D toggle (WAVE removed)
+    // Pure 2D / 3D toggle
     const char* viewNames[] { "2D", "3D" };
     for (int i = 0; i < 2; ++i)
     {
-        makeBtn (viewBtns[size_t (i)], viewNames[i], 652 + i * 44, 10, 42, 24, [this, i]
+        makeBtn (viewBtns[size_t (i)], viewNames[i], 706 + i * 48, 10, 46, 24, [this, i]
         {
             dome = (i == 1);
             viewBtns[0].setToggleState (! dome, dontSendNotification);
             viewBtns[1].setToggleState (dome, dontSendNotification);
-            stageView.repaint();
+            for (auto& cb : camModeBtns)
+                cb.setVisible (dome);
+            invalidateStageBg();
         });
     }
     viewBtns[0].setToggleState (true, dontSendNotification);
 
-    // Input Engine mode switcher: LIVE | POOL (swaps bottom console deck)
-    const char* engineNames[] { "LIVE", "POOL" };
-    for (int i = 0; i < 2; ++i)
-        makeBtn (engineBtns[size_t (i)], engineNames[i], 764 + i * 52, 10, 50, 24, [this, i] { setEngineDeck (i == 1); });
-    engineBtns[0].setToggleState (true, dontSendNotification);
-
-    // Live Bus routing
+    // Input Bus routing (CH1 / SUM / SPLIT)
     const char* inputNames[] { "CH1", "SUM", "SPLIT" };
-    const int inputWidths[] { 46, 46, 54 };
-    int ix = 882;
+    const int inputWidths[] { 52, 52, 60 };
+    int ix = 830;
     for (int i = 0; i < 3; ++i)
     {
         makeBtn (inputBtns[size_t (i)], inputNames[i], ix, 10, inputWidths[i], 24, [this, i]
         {
             inputAttachment->setValueAsCompleteGesture (float (i));
         });
-        ix += inputWidths[i] + 3;
+        ix += inputWidths[i] + 4;
     }
     inputAttachment = std::make_unique<ParameterAttachment> (param ("inputMode"), [this] (float v)
     {
@@ -823,26 +817,43 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
     });
     inputAttachment->sendInitialUpdate();
 
-    makeBtn (zeroBtn, "ZERO", 1104, 8, 70, 28, [this]
+    makeBtn (zeroBtn, "ZERO", 1044, 8, 76, 28, [this]
     {
         audioProcessor.requestResetFieldState();
-        primaryTrail.clear();
-        for (auto& tr : swarmTrails) tr.clear();
+        for (auto& tr : particleTrails) tr.clear();
         stageView.repaint();
     });
-    makeBtn (freezeBtn, "FREEZE", 1182, 8, 80, 28, {});
+    makeBtn (freezeBtn, "FREEZE", 1128, 8, 86, 28, {});
     for (auto* b : { &zeroBtn, &freezeBtn })
         b->getProperties().set ("action", true);
     freezeBtn.setClickingTogglesState (true);
     freezeBinding = std::make_unique<ButtonParameterAttachment> (param ("freeze"), freezeBtn);
 
-    makeBtn (settingsBtn, "", 1288, 8, 34, 28, [this] { openSettingsOverlay(); });
+    makeBtn (settingsBtn, "", 1284, 8, 34, 28, [this] { openSettingsOverlay(); });
     settingsBtn.getProperties().set ("gear", true);
-    settingsBtn.setTooltip ("Settings (Theme, Colours, Grid, Doppler, MIDI)");
+    settingsBtn.setTooltip ("Settings (Theme, Colours, Grid, Particle IDs, Doppler, MIDI CC)");
 
     // --- Middle Opaque Stage & Meters Viewport ---
     addAndMakeVisible (stageView);
     stageView.setBounds (6, 50, 1348, 500);
+
+    // 3D View Angle Mode Selector floating inside stageView (visible in 3D mode only)
+    const char* camLabels[] { "FREE", "ELEV", "PLAN" };
+    const char* camTips[] {
+        "Free 3D Perspective (Drag empty space to orbit; Shift-drag handle for Y)",
+        "Elevation / Side View (Drag handles directly up/down for Y height)",
+        "Plan / Top-Down View (Pure horizontal XZ plane)"
+    };
+    for (int i = 0; i < 3; ++i)
+    {
+        auto& b = camModeBtns[size_t (i)];
+        stageView.addChildComponent (b);
+        b.setButtonText (camLabels[i]);
+        b.setTooltip (camTips[i]);
+        b.setBounds (stageW - 286 + i * 60, 10, 56, 24);
+        b.onClick = [this, i] { set3DCameraMode (static_cast<Camera3DMode> (i)); };
+    }
+    camModeBtns[0].setToggleState (true, dontSendNotification);
 
     // FabFilter-style floating Voices HUD inside stageView
     stageView.addAndMakeVisible (voicesHud);
@@ -855,8 +866,7 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
     });
     voicesAttachment->sendInitialUpdate();
 
-    // --- Bottom Console Deck: LIVE Mode ---
-    // 02 UFI Action Bar
+    // --- Bottom Console: 02 UFI Action Bar ---
     for (int i = 0; i < 5; ++i)
     {
         auto& b = addBtns[size_t (i)];
@@ -882,23 +892,22 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
     makeBtn (backBtn, "<", 462, 621, 20, 32, [this]
     {
         firstSlot = jmax (0, firstSlot - 1);
-        repaint (452, 618, 542, 38);
+        invalidateFaceplate();
     });
     makeBtn (forwardBtn, ">", 964, 621, 20, 32, [this]
     {
         firstSlot = jmin (jmax (0, workingStack.count - 4), firstSlot + 1);
-        repaint (452, 618, 542, 38);
+        invalidateFaceplate();
     });
 
-    // 03 Acoustics & Env: Motion Trigger Mode selector + Energy Env mode toggles
-    makeBtn (motionTriggerBtn, String::fromUTF8 ("FREE \xe2\x96\xbe"), 1152, 563, 76, 20, [this]
+    // --- Bottom Console: 03 Acoustics & Env Header (Audio-Native FREE/LEVEL + full TRIG/FOLLOW) ---
+    makeBtn (motionTriggerBtn, String::fromUTF8 ("FREE \xe2\x96\xbe"), 1126, 563, 72, 20, [this]
     {
         PopupMenu menu;
         menu.setLookAndFeel (&skin);
         menu.addSectionHeader ("MOTION TRIGGER MODE");
-        const char* names[] { "Free-Run (Continuous)", "Level Trigger (Audio)", "MIDI Note Trigger", "Level + MIDI Trigger" };
-        for (int i = 0; i < 4; ++i)
-            menu.addItem (i + 1, names[i], true, motionTriggerIndex == i);
+        menu.addItem (1, "Free-Run (Continuous)", true, motionTriggerIndex == 0);
+        menu.addItem (2, "Level Trigger (Audio Threshold)", true, motionTriggerIndex == 1);
         menu.addSeparator();
         menu.addItem (10, "Fire Manual Trigger Now", motionTriggerIndex != 0);
         menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&motionTriggerBtn),
@@ -913,25 +922,21 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
                 safe->motionTriggerAttachment->setValueAsCompleteGesture (float (r - 1));
             });
     });
-    motionTriggerBtn.setTooltip ("Motion Trigger Mode: Free-Run, Audio Level Trigger, MIDI Note Trigger, or Both");
+    motionTriggerBtn.setTooltip ("Motion Trigger Mode: Free-Run or Audio Level Trigger");
 
     motionTriggerAttachment = std::make_unique<ParameterAttachment> (param ("motionTrigger"), [this] (float v)
     {
-        motionTriggerIndex = jlimit (0, 3, roundToInt (v));
-        const char* shortNames[] { "FREE", "LEVEL", "MIDI", "L+M" };
-        motionTriggerBtn.setButtonText (String (shortNames[motionTriggerIndex]) + String::fromUTF8 (" \xe2\x96\xbe"));
+        motionTriggerIndex = jlimit (0, 1, roundToInt (v));
+        motionTriggerBtn.setButtonText (String (motionTriggerIndex == 0 ? "FREE" : "LEVEL")
+                                        + String::fromUTF8 (" \xe2\x96\xbe"));
         motionTriggerBtn.setToggleState (motionTriggerIndex != 0, dontSendNotification);
         stageView.repaint();
     });
     motionTriggerAttachment->sendInitialUpdate();
 
-    for (int i = 0; i < 2; ++i)
-    {
-        makeBtn (energyModeBtns[size_t (i)], i ? "FLW" : "TRIG", 1236 + i * 54, 563, 52, 20, [this, i]
-        {
-            energyAttachment->setValueAsCompleteGesture (float (i));
-        });
-    }
+    makeBtn (energyModeBtns[0], "TRIG",   1204, 563, 62, 20, [this] { energyAttachment->setValueAsCompleteGesture (0.0f); });
+    makeBtn (energyModeBtns[1], "FOLLOW", 1270, 563, 76, 20, [this] { energyAttachment->setValueAsCompleteGesture (1.0f); });
+
     energyAttachment = std::make_unique<ParameterAttachment> (param ("energyMode"), [this] (float v)
     {
         energyModeBtns[0].setToggleState (v < 0.5f, dontSendNotification);
@@ -941,11 +946,8 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
 
     // 01 Orbit & Swarm (symmetric 5 x 2) + 03 Acoustics & Env (symmetric 3 x 2)
     const char* ids[] {
-        // Row 1 of 01: Azimuth, Orbit Rate, Center X, Center Y, Center Z
         "azimuth", "orbitRate", "centerX", "centerY", "centerZ",
-        // Row 2 of 01: Radius, Spread, Orbit Spread, Time Spread, Level Spread
         "radius", "spread", "orbitSpread", "timeSpread", "levelSpread",
-        // Row 1 & Row 2 of 03: Acoustics & Energy Env
         "doppler", "distanceGain", "air", "energyThreshold", "energyAttack", "energyRelease"
     };
     const char* units[] {
@@ -966,9 +968,9 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
         knobParamIndices[size_t (i)] = audioProcessor.findParameterIndexById (ids[i]);
         e.onRightClick = [this, i] { showKnobMidiMenu (knobParamIndices[size_t (i)], knobs[size_t (i)]); };
         e.caption = e.getName().replace ("Energy ", "");
-        if (i == kOrbitSpread) e.caption = "Orbit Sprd";
-        if (i == kTimeSpread)  e.caption = "Time Sprd";
-        if (i == kLevelSpread) e.caption = "Level Sprd";
+        if (i == kOrbitSpread)  e.caption = "Orbit Sprd";
+        if (i == kTimeSpread)   e.caption = "Time Sprd";
+        if (i == kLevelSpread)  e.caption = "Level Sprd";
         if (i == kDistanceGain) e.caption = "Dist Gain";
         e.unit = String::fromUTF8 (units[i]);
         e.decimals = digits[i];
@@ -1048,6 +1050,8 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
             }
             if (pIdx >= 0)
                 showKnobMidiMenu (pIdx, force[size_t (i)]);
+            else
+                force[size_t (i)].openInlineNumericEditor();
         };
     }
     force[6].setRange (0.0, 100.0, 0.1);
@@ -1064,14 +1068,7 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
     addAndMakeVisible (envScopeView);
     envScopeView.setBounds (1014, 795, 326, 34);
 
-    // Bottom Console Deck: POOL Mode button (hidden by default)
-    addChildComponent (backToLiveBtn);
-    backToLiveBtn.setButtonText ("Return to LIVE Console");
-    backToLiveBtn.setBounds (586, 782, 188, 28);
-    backToLiveBtn.getProperties().set ("action", true);
-    backToLiveBtn.onClick = [this] { setEngineDeck (false); };
-
-    // Apply persisted settings & kick off 30 Hz UI update
+    // Apply persisted settings & start 30 Hz UI update
     applySettings (UserSettings::load(), false);
     setSize (1360, 840);
     loadStackFromProcessor();
@@ -1271,7 +1268,7 @@ void Observatory::updateModifierList()
     for (auto& b : addBtns)
         b.setEnabled (workingStack.canAdd());
     appendBtn.setEnabled (true);
-    repaint (452, 558, 542, 278);
+    invalidateFaceplate();
 }
 
 void Observatory::updateModifierControls()
@@ -1281,9 +1278,9 @@ void Observatory::updateModifierControls()
     for (auto& e : force)
         e.setVisible (false);
 
-    if (poolDeckActive || ! isPositiveAndBelow (selectedModifierIndex, workingStack.count))
+    if (! isPositiveAndBelow (selectedModifierIndex, workingStack.count))
     {
-        repaint (452, 654, 542, 182);
+        invalidateFaceplate();
         return;
     }
 
@@ -1291,7 +1288,6 @@ void Observatory::updateModifierControls()
     const auto& spec = modifierTypeSpec (m.type);
     const int n = spec.parameterCount;
 
-    // Left 3 x 2 spacious grid for up to 6 modifier parameters
     for (int i = 0; i < n; ++i)
     {
         auto& e = force[size_t (i)];
@@ -1306,7 +1302,6 @@ void Observatory::updateModifierControls()
 
         if (n <= 2)
         {
-            // Center the 2 knobs gracefully in the left panel
             e.setBounds (522 + i * 144, 706, 126, 98);
         }
         else
@@ -1318,7 +1313,6 @@ void Observatory::updateModifierControls()
         e.setVisible (true);
     }
 
-    // Right 1 x 2 fixed modulation column (ENV MIX top, SLOT strength bottom)
     force[6].setValue (m.energyAmount * 100.0, dontSendNotification);
     force[7].bind (audioProcessor.fieldParameter (5 + selectedModifierIndex));
     force[6].setBounds (862, 675, 122, 76);
@@ -1327,11 +1321,11 @@ void Observatory::updateModifierControls()
     force[7].setVisible (true);
 
     refreshKnobMidiBadges();
-    repaint (452, 654, 542, 182);
+    invalidateFaceplate();
 }
 
 //==============================================================================
-// 30 Hz Timer — ONLY repaints isolated opaque sub-components & dirty knobs
+// 30 Hz Timer — Isolated Opaque Sub-Views + Zero Idle Full-Window Dirty Unions
 //==============================================================================
 void Observatory::timerCallback()
 {
@@ -1355,20 +1349,19 @@ void Observatory::timerCallback()
     const int previousFormat = visual.outputFormat;
     visual = audioProcessor.getVisualState();
     if (visual.outputFormat != previousFormat)
-        repaint (162, 10, 72, 24);
-
-    // Compact directional trails
-    primaryTrail.push_back (visual.position);
-    while (primaryTrail.size() > maxPrimaryTrail)
-        primaryTrail.pop_front();
-
-    for (int i = 1; i < orbitalis::maxParticles; ++i)
     {
-        auto& tr = swarmTrails[size_t (i)];
+        invalidateFaceplate();
+        invalidateStageBg();
+    }
+
+    // Equal compact directional trails for ALL active particles (12 frames)
+    for (int i = 0; i < orbitalis::maxParticles; ++i)
+    {
+        auto& tr = particleTrails[size_t (i)];
         if (i < visual.particleCount)
         {
             tr.push_back (visual.particlePositions[size_t (i)]);
-            while (tr.size() > maxSwarmTrail)
+            while (tr.size() > maxParticleTrail)
                 tr.pop_front();
         }
         else if (! tr.empty())
@@ -1401,38 +1394,56 @@ void Observatory::timerCallback()
             peaks[i] = jmax (0.0f, peaks[i] - 0.014f);
         }
 
-        if (linear >= 0.944f) // >= -0.5 dBFS
+        if (linear >= 0.944f)
             clipHold[i] = 45;
         else if (clipHold[i] > 0)
             --clipHold[i];
     }
 
+    const float inNorm = norm (visual.inputLevelDb);
     std::rotate (samples.begin(), samples.begin() + 1, samples.end());
     std::rotate (envelopes.begin(), envelopes.begin() + 1, envelopes.end());
-    samples.back() = norm (visual.inputLevelDb);
+    samples.back() = inNorm;
     envelopes.back() = visual.energyEnvelope;
 
-    if (! poolDeckActive)
+    if (inNorm > 0.004f || visual.energyEnvelope > 0.004f)
+        envActiveHold = 320;
+    else if (envActiveHold > 0)
+        --envActiveHold;
+
+    if (isPositiveAndBelow (selectedModifierIndex, workingStack.count))
     {
-        if (isPositiveAndBelow (selectedModifierIndex, workingStack.count))
-        {
-            const bool active = workingStack.modifiers[size_t (selectedModifierIndex)].enabled;
-            const float modAmt = active ? visual.energyEnvelope * float (force[6].getValue() * 0.01) : 0.0f;
-            for (auto& e : force)
-                if (e.isVisible())
-                    e.setModulation (modAmt);
-        }
-        knobs[kEnergyThreshold].setModulation (visual.energyEnvelope);
-        envScopeView.repaint();
+        const bool active = workingStack.modifiers[size_t (selectedModifierIndex)].enabled;
+        const float modAmt = active ? visual.energyEnvelope * float (force[6].getValue() * 0.01) : 0.0f;
+        for (auto& e : force)
+            if (e.isVisible())
+                e.setModulation (modAmt);
     }
+    knobs[kEnergyThreshold].setModulation (visual.energyEnvelope);
+
+    if (envActiveHold > 0 && (++envScopeTick & 1) == 0)
+        envScopeView.repaint();
 
     stageView.repaint();
 }
 
 //==============================================================================
-// Faceplate Paint (Static — NEVER repainted at 30 Hz!)
+// Cached Static Faceplate — Single 0.1 ms Blit (Zero Flicker!)
 //==============================================================================
 void Observatory::paint (Graphics& g)
+{
+    if (faceplateDirty || faceplateCache.isNull())
+    {
+        if (faceplateCache.isNull() || faceplateCache.getWidth() != 1360 || faceplateCache.getHeight() != 840)
+            faceplateCache = Image (Image::RGB, 1360, 840, false);
+        Graphics cg (faceplateCache);
+        paintFaceplateContent (cg);
+        faceplateDirty = false;
+    }
+    g.drawImageAt (faceplateCache, 0, 0);
+}
+
+void Observatory::paintFaceplateContent (Graphics& g)
 {
     auto& t = skin.t;
 
@@ -1454,8 +1465,8 @@ void Observatory::paint (Graphics& g)
         g.fillPath (hex);
     }
 
-    // Top bar section dividers
-    for (int x : { 154, 294, 639, 750, 1068, 1274 })
+    // Top bar section dividers (clean pure-FX spacing)
+    for (int x : { 158, 304, 688, 814, 1020, 1246 })
     {
         g.setColour (t.base);
         g.drawVerticalLine (x, 10, 34);
@@ -1464,18 +1475,18 @@ void Observatory::paint (Graphics& g)
     }
 
     // ORBITALIS wordmark (G14 Sound Studio logo resides cleanly in Settings)
-    text (g, "ORBITALIS", 28, 2, 120, 40, t.ink, 21.5f, false, Justification::centredLeft);
+    text (g, "ORBITALIS", 28, 2, 124, 40, t.ink, 21.5f, false, Justification::centredLeft);
 
     // Output layout readout
-    well (g, { 164, 12, 66, 20 }, t);
-    text (g, orbitalis::getOutputFormatInfo (visual.outputFormat).name, 165, 12, 64, 20, t.mod, 11.5f, true);
+    well (g, { 168, 12, 68, 20 }, t);
+    text (g, orbitalis::getOutputFormatInfo (visual.outputFormat).name, 169, 12, 66, 20, t.mod, 11.5f, true);
 
     // Middle bezel surrounding opaque stageView
     metal (g, { 0, 44, 1360, 512 }, t);
     g.setColour (t.base);
     g.drawRect (4, 48, 1352, 504, 2);
 
-    // Bottom console deck
+    // Bottom console
     drawConsole (g);
 }
 
@@ -1484,52 +1495,6 @@ void Observatory::drawConsole (Graphics& g)
     auto& t = skin.t;
     metal (g, { 0, 556, 1360, 284 }, t);
 
-    if (poolDeckActive)
-    {
-        // Swappable Sample Pool Deck (Phase 3 Architecture)
-        const Rectangle<int> deckBox (6, 558, 1348, 278);
-        metal (g, deckBox, t);
-        g.setColour (t.accent.withAlpha (0.8f));
-        g.drawRect (deckBox, 1);
-
-        g.setColour (t.base.withAlpha (0.7f));
-        g.drawHorizontalLine (588, 6.0f, 1354.0f);
-        g.setColour (t.edge);
-        g.drawHorizontalLine (589, 6.0f, 1354.0f);
-
-        text (g, String::fromUTF8 ("SAMPLE POOL   \xc2\xb7   MULTI-SAMPLE PARTICLE ENGINE"),
-              22, 558, 460, 30, t.ink, 14.0f, false, Justification::centredLeft);
-        text (g, "PHASE 3 DECK SLOT  (READY)", 1080, 558, 256, 30, t.accent, 11.5f, true, Justification::centredRight);
-
-        // Left drop zone preview
-        const Rectangle<int> dropZone (24, 604, 640, 162);
-        well (g, dropZone, t);
-        g.setColour (t.edge.withAlpha (0.45f));
-        g.drawRect (dropZone.reduced (8), 1);
-        text (g, "DRAG & DROP AUDIO CLIPS HERE  (WAV / AIFF / FLAC)",
-              dropZone.getX(), dropZone.getY() + 48, dropZone.getWidth(), 26, t.digits.withAlpha (0.85f), 13.0f, true);
-        text (g, "Local path references  |  Level Trigger + MIDI Trigger + Loop Modes",
-              dropZone.getX(), dropZone.getY() + 78, dropZone.getWidth(), 22, t.ink.withAlpha (0.55f), 11.5f);
-
-        // Right per-particle randomization preview
-        const Rectangle<int> randZone (684, 604, 650, 162);
-        well (g, randZone, t);
-        text (g, "PER-PARTICLE RANDOMIZATION  (PHASE 3)", 700, 612, 340, 22, t.mod, 11.5f, true, Justification::centredLeft);
-        const char* randLabels[] { "START OFFSET", "VELOCITY / GAIN", "MICRO PITCH", "ENVELOPE SHAPE" };
-        for (int i = 0; i < 4; ++i)
-        {
-            const Rectangle<int> slot (702 + i * 156, 646, 144, 102);
-            g.setColour (rgb (0x161d27));
-            g.fillRoundedRectangle (slot.toFloat(), 6.0f);
-            g.setColour (t.edge.withAlpha (0.4f));
-            g.drawRoundedRectangle (slot.toFloat(), 6.0f, 1.0f);
-            text (g, randLabels[i], slot.getX() + 4, slot.getY() + 14, slot.getWidth() - 8, 20, t.digits.withAlpha (0.8f), 10.5f, true);
-            text (g, "READY", slot.getX(), slot.getY() + 50, slot.getWidth(), 22, t.ink.withAlpha (0.4f), 11.0f, true);
-        }
-        return;
-    }
-
-    // --- LIVE Mode Console: 3 balanced modules ---
     const Rectangle<int> box01 (6,    558, 440, 278);
     const Rectangle<int> box02 (452,  558, 542, 278);
     const Rectangle<int> box03 (1000, 558, 354, 278);
@@ -1549,13 +1514,11 @@ void Observatory::drawConsole (Graphics& g)
     text (g, String::fromUTF8 ("01   \xc2\xb7   ORBIT & SWARM"), 18, 558, 220, 29, t.ink, 13.5f, false, Justification::centredLeft);
     text (g, "ORBIT  |  CENTER XYZ", 252, 558, 182, 29, t.ink.withAlpha (0.62f), 10.2f, true, Justification::centredRight);
 
-    // Subtle horizontal separator between Row 1 (Orbit/Center) and Row 2 (Radius/Swarm)
     g.setColour (t.base.withAlpha (0.55f));
     g.drawHorizontalLine (712, 16.0f, 436.0f);
     g.setColour (t.edge.withAlpha (0.45f));
     g.drawHorizontalLine (713, 16.0f, 436.0f);
 
-    // Subtle vertical sub-group hairlines (Orbit | Center XYZ on row 1, Radius | Spread on row 2)
     g.setColour (t.base.withAlpha (0.45f));
     g.drawVerticalLine (183, 602, 704);
     g.drawVerticalLine (99,  722, 826);
@@ -1605,7 +1568,6 @@ void Observatory::drawConsole (Graphics& g)
               464, 656, 360, 17, t.ink, 11.0f, true, Justification::centredLeft);
         text (g, "MODULATION", 862, 656, 122, 17, t.ink.withAlpha (0.78f), 10.5f, true, Justification::centred);
 
-        // Clean vertical divider between left 3x2 force params and right 1x2 ENV MIX / SLOT
         g.setColour (t.base.withAlpha (0.65f));
         g.drawVerticalLine (854, 676, 828);
         g.setColour (t.edge.withAlpha (0.5f));
@@ -1618,8 +1580,8 @@ void Observatory::drawConsole (Graphics& g)
               464, 744, 518, 22, t.ink.withAlpha (0.68f), 12.5f);
     }
 
-    // 03 Acoustics & Env Header (compact to give Motion Trigger & Env Mode buttons breathing room)
-    text (g, String::fromUTF8 ("03 \xc2\xb7 ACOUSTICS"), 1010, 558, 138, 29, t.ink, 13.0f, false, Justification::centredLeft);
+    // 03 Acoustics Header (ample room for FREE/LEVEL + TRIG + full FOLLOW)
+    text (g, String::fromUTF8 ("03 \xc2\xb7 ACOUSTICS"), 1008, 558, 114, 29, t.ink, 12.5f, false, Justification::centredLeft);
 }
 
 void Observatory::paintEnvScope (Graphics& g)
@@ -1649,16 +1611,46 @@ void Observatory::paintEnvScope (Graphics& g)
 }
 
 //==============================================================================
-// Stage + Right Meters (inside opaque StageViewport: 1348 x 500)
+// Stage + Right Meters (inside opaque StageViewport: 1348 x 500, cached bg)
 //==============================================================================
-void Observatory::paintStageAndMeters (Graphics& g)
+void Observatory::rebuildStageBgCache()
 {
+    if (stageBgCache.isNull() || stageBgCache.getWidth() != 1348 || stageBgCache.getHeight() != stageH)
+        stageBgCache = Image (Image::RGB, 1348, stageH, false);
+    Graphics g (stageBgCache);
     g.fillAll (rgb (0x080a0e));
     g.setColour (rgb (0x2f3946));
     g.drawVerticalLine (stageW, 0, stageH);
+    drawStageStaticBg (g);
+    stageBgDirty = false;
+}
 
+void Observatory::paintStageAndMeters (Graphics& g)
+{
+    if (stageBgDirty || stageBgCache.isNull())
+        rebuildStageBgCache();
+
+    g.drawImageAt (stageBgCache, 0, 0);
     drawStage (g);
     drawMeters (g);
+}
+
+float Observatory::stageScale3D() const noexcept
+{
+    if (camMode == Camera3DMode::elevation)
+        return 190.0f / range;
+    if (camMode == Camera3DMode::plan)
+        return stageRadiusPx / range;
+    return jmin (252.0f, 220.0f / (1.415f * std::sin (pitch) + 0.375f * std::cos (pitch))) / range;
+}
+
+float Observatory::stageFloorOffset3D() const noexcept
+{
+    if (camMode == Camera3DMode::elevation)
+        return 0.25f * range * stageScale3D();
+    if (camMode == Camera3DMode::plan)
+        return 0.0f;
+    return 0.375f * range * stageScale3D() * std::cos (pitch);
 }
 
 Observatory::Point Observatory::project (float x, float z, float y) const
@@ -1668,10 +1660,12 @@ Observatory::Point Observatory::project (float x, float z, float y) const
 
     const float s = std::sin (yaw);
     const float c = std::cos (yaw);
-    const float u = jmin (252.0f, 220.0f / (1.415f * std::sin (pitch) + 0.375f * std::cos (pitch))) / range;
+    const float u = stageScale3D();
+    const float sinP = std::sin (pitch);
+    const float cosP = std::cos (pitch);
     return {
         stageCx + u * (c * x - s * z),
-        stageCy + 0.375f * range * u * std::cos (pitch) - u * ((s * x + c * z) * std::sin (pitch) + y * std::cos (pitch))
+        stageCy + stageFloorOffset3D() - u * ((s * x + c * z) * sinP + y * cosP)
     };
 }
 
@@ -1688,10 +1682,10 @@ Observatory::Point Observatory::unprojectToPlaneY (Point screenPt, float planeY)
     const float c = std::cos (yaw);
     const float sinP = jmax (0.08f, std::sin (pitch));
     const float cosP = std::cos (pitch);
-    const float u = jmin (252.0f, 220.0f / (1.415f * sinP + 0.375f * cosP)) / range;
+    const float u = stageScale3D();
 
     const float dx = (screenPt.x - stageCx) / u;
-    const float dy = (stageCy + 0.375f * range * u * cosP - screenPt.y - u * planeY * cosP) / (u * sinP);
+    const float dy = (stageCy + stageFloorOffset3D() - screenPt.y - u * planeY * cosP) / (u * sinP);
 
     return { c * dx + s * dy, -s * dx + c * dy };
 }
@@ -1700,27 +1694,23 @@ float Observatory::elevationPerPixel() const
 {
     if (! dome)
         return range / stageRadiusPx;
-    const float sinP = std::sin (pitch);
     const float cosP = jmax (0.15f, std::cos (pitch));
-    const float u = jmin (252.0f, 220.0f / (1.415f * sinP + 0.375f * cosP)) / range;
-    return 1.0f / (u * cosP);
+    return 1.0f / (stageScale3D() * cosP);
 }
 
 float Observatory::depthFactor (float x, float y, float z) const
 {
     if (dome)
     {
-        // Positive depth = closer to camera along rotated view vector
         const float viewZ = (std::sin (yaw) * x + std::cos (yaw) * z) * std::cos (pitch)
                             - y * std::sin (pitch);
         const float normDepth = jlimit (-1.0f, 1.0f, -viewZ / jmax (1.0f, range));
-        return jlimit (0.68f, 1.38f, 1.0f + 0.35f * normDepth);
+        return jlimit (0.70f, 1.34f, 1.0f + 0.32f * normDepth);
     }
-    // In 2D top-down view: closer to listener & higher elevation (+Y) scale slightly larger
     const float dist = std::hypot (x, z);
-    const float nearBoost = 1.0f - 0.28f * jlimit (0.0f, 1.0f, dist / jmax (1.0f, range));
-    const float elevBoost = 0.22f * jlimit (-1.0f, 1.0f, y / jmax (1.0f, range));
-    return jlimit (0.72f, 1.38f, nearBoost + elevBoost);
+    const float nearBoost = 1.0f - 0.24f * jlimit (0.0f, 1.0f, dist / jmax (1.0f, range));
+    const float elevBoost = 0.20f * jlimit (-1.0f, 1.0f, y / jmax (1.0f, range));
+    return jlimit (0.74f, 1.34f, nearBoost + elevBoost);
 }
 
 Observatory::Point Observatory::handle (int i) const
@@ -1747,12 +1737,11 @@ Observatory::Point Observatory::radiusHandlePoint() const
     return project (cx + r, cz, cy);
 }
 
-void Observatory::drawStage (Graphics& g)
+void Observatory::drawStageStaticBg (Graphics& g)
 {
     Graphics::ScopedSaveState save (g);
     g.reduceClipRegion (0, 0, stageW, stageH);
 
-    const auto& t = skin.t;
     auto circle = [&] (Point p, float r, Colour colour, float stroke = 0.0f)
     {
         g.setColour (colour);
@@ -1772,7 +1761,6 @@ void Observatory::drawStage (Graphics& g)
     const auto dim   = rgb (0x7f93a6);
     const Point origin = project (0.0f, 0.0f);
 
-    // 1. Background Grid (respects UserSettings::gridDensity)
     if (! dome)
     {
         if (settings.gridDensity >= 1)
@@ -1781,7 +1769,7 @@ void Observatory::drawStage (Graphics& g)
             const int count = stageW / (2 * stepPx) + 1;
             for (int i = -count; i <= count; ++i)
             {
-                const bool isMajor = (i % (settings.gridDensity == 2 ? 4 : 4)) == 0;
+                const bool isMajor = (i % 4) == 0;
                 g.setColour (isMajor ? major : minor);
                 g.drawVerticalLine (roundToInt (stageCx) + i * stepPx, 0, stageH);
                 g.drawHorizontalLine (roundToInt (stageCy) + i * stepPx, 0, stageW);
@@ -1789,7 +1777,6 @@ void Observatory::drawStage (Graphics& g)
         }
         else
         {
-            // Low density: clean crosshair axes only
             line ({ 0.0f, stageCy }, { float (stageW), stageCy }, major, 1.0f);
             line ({ stageCx, 0.0f }, { stageCx, float (stageH) }, major, 1.0f);
         }
@@ -1815,6 +1802,34 @@ void Observatory::drawStage (Graphics& g)
             }
         }
     }
+    else if (camMode == Camera3DMode::elevation)
+    {
+        // Clean orthographic side/elevation grid with explicit Y height lines!
+        const float u = stageScale3D();
+        const float floorY = stageCy + stageFloorOffset3D();
+        const int stepCount = settings.gridDensity == 0 ? 2 : (settings.gridDensity == 2 ? 8 : 4);
+        const float stepM = range / float (stepCount);
+
+        for (int i = -stepCount * 2; i <= stepCount * 2; ++i)
+        {
+            const float m = float (i) * stepM;
+            const float px = stageCx + m * u;
+            const float py = floorY - m * u;
+            const bool isZero = (i == 0);
+            if (px >= 0.0f && px <= float (stageW))
+                line ({ px, 0.0f }, { px, float (stageH) }, isZero ? rgb (0x354659) : rgb (0x16202b), isZero ? 1.2f : 1.0f);
+            if (py >= 36.0f && py <= float (stageH - 30))
+            {
+                line ({ 0.0f, py }, { float (stageW), py }, isZero ? rgb (0x445a72) : rgb (0x16202b), isZero ? 1.5f : 1.0f);
+                if (i % (settings.gridDensity == 2 ? 2 : 1) == 0)
+                {
+                    const String label = (m > 0.01f ? "+" : "") + String (m, stepM < 1.0f ? 1 : 0) + "m";
+                    text (g, label, 12, roundToInt (py) - 7, 46, 14, isZero ? rgb (0x9bb3c9) : dim.withAlpha (0.68f), 9.8f, true, Justification::centredLeft);
+                }
+            }
+        }
+        text (g, "Y ELEVATION", 12, 48, 84, 14, dim.withAlpha (0.7f), 9.6f, true, Justification::centredLeft);
+    }
     else
     {
         const int divs = settings.gridDensity == 0 ? 4 : (settings.gridDensity == 2 ? 16 : 10);
@@ -1826,17 +1841,90 @@ void Observatory::drawStage (Graphics& g)
             line (project (v, -range), project (v, range), col);
             line (project (-range, v), project (range, v), col);
         }
-        for (float v : { -range, range })
+        if (camMode == Camera3DMode::free)
         {
-            const float h = range * 0.75f;
-            line (project (v, -range, h), project (v, range, h), rgb (0x364759));
-            line (project (-range, v, h), project (range, v, h), rgb (0x364759));
-            for (float z : { -range, range })
-                line (project (v, z), project (v, z, h), rgb (0x2a3644));
+            for (float v : { -range, range })
+            {
+                const float h = range * 0.75f;
+                line (project (v, -range, h), project (v, range, h), rgb (0x364759));
+                line (project (-range, v, h), project (range, v, h), rgb (0x364759));
+                for (float z : { -range, range })
+                    line (project (v, z), project (v, z, h), rgb (0x2a3644));
+            }
         }
     }
 
-    // 1b. Unified 2D & 3D Interactive Orbit Ring, Emitter Anchor (X/Y/Z), & Force Handles
+    // Subtle physical listening-room ring at 5m cached in static bg
+    const auto neutralBed = settings.bedSpeakerColour (rgb (0x64788c));
+    constexpr float speakerBedRadiusM = 5.0f;
+    if (! dome)
+    {
+        const float roomPx = speakerBedRadiusM * stageRadiusPx / range;
+        if (roomPx >= 6.0f && roomPx <= stageW * 1.2f)
+        {
+            Path roomCircle, dashedRoom;
+            roomCircle.addEllipse (origin.x - roomPx, origin.y - roomPx, 2.0f * roomPx, 2.0f * roomPx);
+            const float dashPat[] { 3.0f, 5.0f };
+            PathStrokeType (1.0f).createDashedStroke (dashedRoom, roomCircle, dashPat, 2);
+            g.setColour (neutralBed.withAlpha (0.28f));
+            g.fillPath (dashedRoom);
+        }
+    }
+    else if (camMode != Camera3DMode::elevation)
+    {
+        Path roomRing;
+        constexpr int segs = 40;
+        for (int k = 0; k <= segs; ++k)
+        {
+            const float a = float (k) * MathConstants<float>::twoPi / float (segs);
+            const auto pt = project (speakerBedRadiusM * std::sin (a), speakerBedRadiusM * std::cos (a), 0.0f);
+            if (k == 0) roomRing.startNewSubPath (pt);
+            else        roomRing.lineTo (pt);
+        }
+        g.setColour (neutralBed.withAlpha (0.22f));
+        g.strokePath (roomRing, PathStrokeType (1.0f));
+    }
+
+    // Footer hints cached in static bg
+    String hint;
+    if (! dome)
+        hint = "2D VIEW (XZ)   /   DRAG HANDLES (SHIFT = Y)   /   WHEEL TO ZOOM";
+    else if (camMode == Camera3DMode::elevation)
+        hint = "3D ELEVATION   /   DRAG HANDLES DIRECTLY FOR Y HEIGHT   /   DRAG SPACE TO TURN   /   WHEEL TO ZOOM";
+    else if (camMode == Camera3DMode::plan)
+        hint = "3D PLAN (XZ)   /   DRAG HANDLES ON HORIZONTAL PLANE   /   WHEEL TO ZOOM";
+    else
+        hint = "3D FREE   /   DRAG HANDLES (SHIFT = Y)   /   DRAG SPACE TO ORBIT   /   WHEEL TO ZOOM";
+
+    text (g, hint, 18, stageH - 28, 700, 20, dim.withAlpha (0.75f), 10.2f, true, Justification::centredLeft);
+    text (g, "DBL-CLICK VALUE TO TYPE", stageW - 186, stageH - 28, 172, 20,
+          dim.withAlpha (0.62f), 10.0f, true, Justification::centredRight);
+}
+
+void Observatory::drawStage (Graphics& g)
+{
+    Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (0, 0, stageW, stageH);
+
+    const auto& t = skin.t;
+    auto circle = [&] (Point p, float r, Colour colour, float stroke = 0.0f)
+    {
+        g.setColour (colour);
+        const auto box = Rectangle<float> (2.0f * r, 2.0f * r).withCentre (p);
+        if (stroke > 0.0f) g.drawEllipse (box, stroke);
+        else               g.fillEllipse (box);
+    };
+    auto line = [&] (Point p, Point q, Colour colour, float w = 1.0f)
+    {
+        g.setColour (colour);
+        g.drawLine ({ p, q }, w);
+    };
+    auto polar = [] (float a, float r) { return Point (r * std::sin (a), r * std::cos (a)); };
+
+    const auto dim = rgb (0x7f93a6);
+    const Point origin = project (0.0f, 0.0f);
+
+    // 1. Unified 2D & 3D Interactive Orbit Ring, Emitter Anchor (X/Y/Z), & Force Handles
     {
         const float cx = float (knobs[kCenterX].getValue());
         const float cy = float (knobs[kCenterY].getValue());
@@ -1845,7 +1933,6 @@ void Observatory::drawStage (Graphics& g)
         const auto centre = project (cx, cz, cy);
         const auto rHandle = radiusHandlePoint();
 
-        // Draw orbit circle (exact circle in 2D, projected 48-segment 3D ring in 3D)
         if (! dome)
         {
             circle (centre, rad * stageRadiusPx / range, t.accent.withAlpha (0.48f), 1.25f);
@@ -1864,7 +1951,7 @@ void Observatory::drawStage (Graphics& g)
                 if (k == 0) { ring3d.startNewSubPath (pt); shadow3d.startNewSubPath (sh); }
                 else        { ring3d.lineTo (pt);          shadow3d.lineTo (sh); }
             }
-            if (std::abs (cy) > 0.05f)
+            if (std::abs (cy) > 0.05f && camMode != Camera3DMode::plan)
             {
                 g.setColour (t.accent.withAlpha (0.16f));
                 g.strokePath (shadow3d, PathStrokeType (1.0f));
@@ -1872,30 +1959,30 @@ void Observatory::drawStage (Graphics& g)
                 line (centre, floorCentre, t.accent.withAlpha (0.55f), 1.2f);
                 circle (floorCentre, 3.0f, t.accent.withAlpha (0.45f));
             }
-            g.setColour (t.accent.withAlpha (0.52f));
+            g.setColour (t.accent.withAlpha (0.55f));
             g.strokePath (ring3d, PathStrokeType (1.35f));
         }
 
-        // Center anchor crosshair (+ hover / active drag glow)
         const bool centerHot = (hoveredHandle == -2 || drag == -2);
         if (centerHot)
-            circle (centre, 14.0f, t.accent.withAlpha (0.20f));
+            circle (centre, 15.0f, t.accent.withAlpha (0.20f));
         line (centre.translated (-10.0f, 0.0f), centre.translated (10.0f, 0.0f),
               centerHot ? Colours::white : t.accent.withAlpha (0.9f), centerHot ? 2.1f : 1.6f);
         line (centre.translated (0.0f, -10.0f), centre.translated (0.0f, 10.0f),
               centerHot ? Colours::white : t.accent.withAlpha (0.9f), centerHot ? 2.1f : 1.6f);
-        if ((drag == -2 && draggingElevation) || (dome && std::abs (cy) > 0.05f))
+        if ((drag == -2 && (draggingElevation || (dome && camMode == Camera3DMode::elevation)))
+            || (dome && std::abs (cy) > 0.05f))
+        {
             text (g, "Y " + String (cy, 2) + "m", roundToInt (centre.x) + 12, roundToInt (centre.y) - 18,
                   66, 14, Colours::white.withAlpha (0.9f), 10.2f, true, Justification::centredLeft);
+        }
 
-        // Radius handle square
         const bool radiusHot = (hoveredHandle == -3 || drag == -3);
         if (radiusHot)
-            circle (rHandle, 11.0f, t.accent.withAlpha (0.22f));
+            circle (rHandle, 12.0f, t.accent.withAlpha (0.22f));
         g.setColour (radiusHot ? Colours::white : t.accent.withAlpha (0.9f));
         g.drawRect (rHandle.x - 4.5f, rHandle.y - 4.5f, 9.0f, 9.0f, radiusHot ? 2.0f : 1.6f);
 
-        // Force field handles (2D & 3D)
         for (int i = 0; i < workingStack.count; ++i)
         {
             const auto& m = workingStack.modifiers[size_t (i)];
@@ -1938,22 +2025,22 @@ void Observatory::drawStage (Graphics& g)
             }
             else if (m.type == MT::wind)
             {
-                if (dome && std::abs (m.velocityY) > 0.05f)
+                if (dome && camMode != Camera3DMode::plan && std::abs (m.velocityY) > 0.05f)
                     line (p, project (m.velocityX, m.velocityZ, 0.0f), colour.withAlpha (0.4f), 1.0f);
                 if (p != origin)
                     g.drawArrow ({ origin, p }, isHot ? 2.2f : 1.6f, 9.0f, 12.0f);
                 circle (p, isHot ? 5.2f : 4.2f, isHot ? Colours::white : colour);
-                if (drag == i && draggingElevation)
+                if (drag == i && (draggingElevation || (dome && camMode == Camera3DMode::elevation)))
                     text (g, "VY " + String (m.velocityY, 1), roundToInt (p.x) + 12, roundToInt (p.y) + 4,
                           58, 14, Colours::white, 10.0f, true, Justification::centredLeft);
             }
             else if (m.type == MT::tether)
             {
-                if (dome && std::abs (m.tetherAnchorY) > 0.05f)
+                if (dome && camMode != Camera3DMode::plan && std::abs (m.tetherAnchorY) > 0.05f)
                     line (p, project (m.tetherAnchorX, m.tetherAnchorZ, 0.0f), colour.withAlpha (0.45f), 1.0f);
                 g.setColour (isHot ? Colours::white : colour);
                 g.drawRect (p.x - 11.0f, p.y - 11.0f, 22.0f, 22.0f, isHot ? 2.1f : 1.5f);
-                if (drag == i && draggingElevation)
+                if (drag == i && (draggingElevation || (dome && camMode == Camera3DMode::elevation)))
                     text (g, "Y " + String (m.tetherAnchorY, 2) + "m", roundToInt (p.x) + 14, roundToInt (p.y) + 4,
                           62, 14, Colours::white, 10.0f, true, Justification::centredLeft);
             }
@@ -1973,35 +2060,6 @@ void Observatory::drawStage (Graphics& g)
     constexpr float speakerHeightRadiusM = 3.6f;
     constexpr float speakerHeightYM      = 3.4f;
 
-    // Subtle physical listening-room ring at 5m so zoom scale feels grounded in real space
-    if (! dome)
-    {
-        const float roomPx = speakerBedRadiusM * stageRadiusPx / range;
-        if (roomPx >= 6.0f && roomPx <= stageW * 1.2f)
-        {
-            Path roomCircle, dashedRoom;
-            roomCircle.addEllipse (origin.x - roomPx, origin.y - roomPx, 2.0f * roomPx, 2.0f * roomPx);
-            const float dashPat[] { 3.0f, 5.0f };
-            PathStrokeType (1.0f).createDashedStroke (dashedRoom, roomCircle, dashPat, 2);
-            g.setColour (neutralBed.withAlpha (0.28f));
-            g.fillPath (dashedRoom);
-        }
-    }
-    else
-    {
-        Path roomRing;
-        constexpr int segs = 40;
-        for (int k = 0; k <= segs; ++k)
-        {
-            const float a = float (k) * MathConstants<float>::twoPi / float (segs);
-            const auto pt = project (speakerBedRadiusM * std::sin (a), speakerBedRadiusM * std::cos (a), 0.0f);
-            if (k == 0) roomRing.startNewSubPath (pt);
-            else        roomRing.lineTo (pt);
-        }
-        g.setColour (neutralBed.withAlpha (0.22f));
-        g.strokePath (roomRing, PathStrokeType (1.0f));
-    }
-
     for (int i = 0; i < fmt.speakerCount; ++i)
     {
         const auto& sp = fmt.speakers[size_t (i)];
@@ -2013,7 +2071,7 @@ void Observatory::drawStage (Graphics& g)
         const auto p = project (v.x, v.y, spYM);
         const auto baseColour = sp.isHeight ? neutralHeight : neutralBed;
 
-        if (dome && sp.isHeight)
+        if (dome && sp.isHeight && camMode != Camera3DMode::plan)
             line (project (v.x, v.y, 0.0f), p, neutralHeight.withAlpha (0.22f), 0.9f);
 
         const float a = smoothLevels[size_t (sp.channel)];
@@ -2021,10 +2079,7 @@ void Observatory::drawStage (Graphics& g)
         if (a > 0.02f)
         {
             const float glowR = (7.0f + a * 11.0f) * spScale;
-            ColourGradient halo (baseColour.brighter (0.35f).withAlpha (0.26f * a), p.x, p.y,
-                                 baseColour.withAlpha (0.0f), p.x + glowR, p.y, true);
-            g.setGradientFill (halo);
-            g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
+            circle (p, glowR, baseColour.brighter (0.35f).withAlpha (0.18f * a));
         }
 
         const float ringR = 4.0f * spScale;
@@ -2039,14 +2094,12 @@ void Observatory::drawStage (Graphics& g)
         }
     }
 
-    // 3. SpinTracer-Inspired Pure Solid Blue Particles + Short Directional Trails + Depth Scaling
-    const auto primaryCol = settings.primaryParticleColour();
-    const auto swarmCol   = settings.swarmParticleColour();
+    // 3. Equal Peer SpinTracer-Style Pure Solid Blue Particles + Equal Short Trails
+    const auto particleCol = settings.primaryParticleColour();
 
-    // Short directional micro-trails for swarm particles
-    for (int pIdx = 1; pIdx < visual.particleCount; ++pIdx)
+    for (int pIdx = 0; pIdx < visual.particleCount; ++pIdx)
     {
-        const auto& tr = swarmTrails[size_t (pIdx)];
+        const auto& tr = particleTrails[size_t (pIdx)];
         if (tr.size() < 2)
             continue;
         Point prev = project (tr[0][0], tr[0][2], tr[0][1]);
@@ -2054,25 +2107,11 @@ void Observatory::drawStage (Graphics& g)
         {
             const Point cur = project (tr[k][0], tr[k][2], tr[k][1]);
             const float frac = float (k) / float (tr.size());
-            line (prev, cur, swarmCol.withAlpha (0.30f * frac * frac), 0.7f + 0.9f * frac);
+            line (prev, cur, particleCol.withAlpha (0.46f * frac * frac), 0.8f + 1.4f * frac);
             prev = cur;
         }
     }
 
-    // Short tapered directional tail for Primary Particle P1 (max 16 frames)
-    if (primaryTrail.size() >= 2)
-    {
-        Point prev = project (primaryTrail[0][0], primaryTrail[0][2], primaryTrail[0][1]);
-        for (size_t k = 1; k < primaryTrail.size(); ++k)
-        {
-            const Point cur = project (primaryTrail[k][0], primaryTrail[k][2], primaryTrail[k][1]);
-            const float frac = float (k) / float (primaryTrail.size());
-            line (prev, cur, primaryCol.withAlpha (0.68f * frac * frac), 0.8f + 2.0f * frac);
-            prev = cur;
-        }
-    }
-
-    // Depth-sort particles back-to-front so closer particles naturally occlude farther ones
     std::array<int, orbitalis::maxParticles> order {};
     std::iota (order.begin(), order.begin() + visual.particleCount, 0);
     std::sort (order.begin(), order.begin() + visual.particleCount, [this] (int a, int b)
@@ -2088,34 +2127,26 @@ void Observatory::drawStage (Graphics& g)
         const auto v = visual.particlePositions[size_t (i)];
         const auto p = project (v[0], v[2], v[1]);
         const float df = depthFactor (v[0], v[1], v[2]);
-        const bool isPrimary = (i == 0);
-        const auto colour = isPrimary ? primaryCol : swarmCol;
 
-        if (dome)
+        if (dome && camMode != Camera3DMode::plan)
         {
             const auto floorPt = project (v[0], v[2], 0.0f);
-            line (p, floorPt, colour.withAlpha (isPrimary ? 0.42f : 0.24f), isPrimary ? 1.05f : 0.8f);
-            g.setColour (colour.withAlpha (isPrimary ? 0.25f : 0.14f));
-            const float sr = (isPrimary ? 5.6f : 3.6f) * df;
+            line (p, floorPt, particleCol.withAlpha (0.30f), 0.9f);
+            g.setColour (particleCol.withAlpha (0.18f));
+            const float sr = 4.4f * df;
             g.fillEllipse (floorPt.x - sr, floorPt.y - sr * 0.48f, sr * 2.0f, sr * 0.96f);
         }
 
-        const float coreR = (isPrimary ? 6.4f : 4.0f) * df;
-        const float glowR = coreR * (isPrimary ? 2.4f : 2.0f);
+        const float coreR = 5.2f * df;
+        const float glowR = coreR * 2.1f;
 
-        // Tight subtle luminous halo (keeps SpinTracer crisp solid-disc feel)
-        ColourGradient glow (colour.withAlpha (isPrimary ? 0.34f : 0.22f), p.x, p.y,
-                             colour.withAlpha (0.0f), p.x + glowR, p.y, true);
-        g.setGradientFill (glow);
-        g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
+        circle (p, glowR, particleCol.withAlpha (0.14f));
+        circle (p, coreR, particleCol);
 
-        // Pure solid blue disc
-        circle (p, coreR, isPrimary ? colour : colour.withAlpha (0.86f));
-        if (isPrimary)
+        if (settings.showParticleLabels)
         {
-            circle (p, coreR + 1.2f, colour.brighter (0.45f).withAlpha (0.75f), 1.1f);
-            text (g, "P1", roundToInt (p.x + coreR) + 4, roundToInt (p.y - coreR) - 11,
-                  24, 14, colour.brighter (0.55f), 11.2f, true, Justification::centredLeft);
+            text (g, "P" + String (i + 1), roundToInt (p.x + coreR) + 3, roundToInt (p.y - coreR) - 10,
+                  24, 13, particleCol.brighter (0.55f), 10.2f, true, Justification::centredLeft);
         }
     }
 
@@ -2123,7 +2154,7 @@ void Observatory::drawStage (Graphics& g)
     const auto v = visual.position;
     auto fmtNum = [] (float n) { return String (n, 2); };
     String lines[] {
-        "P1  X " + fmtNum (v[0]) + "  Y " + fmtNum (v[1]) + "  Z " + fmtNum (v[2])
+        "POS  X " + fmtNum (v[0]) + "  Y " + fmtNum (v[1]) + "  Z " + fmtNum (v[2])
             + " m   |   AZ " + fmtNum (visual.azimuthDegrees) + "  EL " + fmtNum (visual.elevationDegrees)
             + "  DIST " + fmtNum (visual.distance) + " m",
         "DOP " + String (visual.dopplerRatio, 3) + "  DELAY " + fmtNum (visual.dopplerDelayMs)
@@ -2140,10 +2171,11 @@ void Observatory::drawStage (Graphics& g)
         text (g, "|  " + right, 244, 10 + 17 * i, 288, 16, i ? dim : t.mod,  11.4f, true, Justification::centredLeft);
     }
 
-    // 5. Top-right Status Badges (Trigger / MIDI) + Mouse-Wheel Zoom Range Pill
+    // 5. Top-right Status Badge (Armed/Running when in Level Trigger) + Zoom Range Pill
     if (motionTriggerIndex != 0)
     {
-        const Rectangle<float> trigPill (float (scalePillBounds.getX() - 96), 10.0f, 88.0f, 24.0f);
+        const float trigX = dome ? float (stageW - 384) : float (scalePillBounds.getX() - 96);
+        const Rectangle<float> trigPill (trigX, 10.0f, 88.0f, 24.0f);
         const bool active = visual.motionActive;
         g.setColour (rgb (0x0c1118).withAlpha (0.86f));
         g.fillRoundedRectangle (trigPill, 11.0f);
@@ -2155,17 +2187,6 @@ void Observatory::drawStage (Graphics& g)
               active ? rgb (0x6ee7b7) : rgb (0xfcd34d), 10.2f, true);
     }
 
-    if (visual.midiActive)
-    {
-        const float midiX = float (scalePillBounds.getX() - (motionTriggerIndex != 0 ? 152 : 56));
-        const Rectangle<float> midiPill (midiX, 10.0f, 48.0f, 24.0f);
-        g.setColour (rgb (0x0c1118).withAlpha (0.86f));
-        g.fillRoundedRectangle (midiPill, 11.0f);
-        g.setColour (t.mod);
-        g.drawRoundedRectangle (midiPill, 11.0f, 1.1f);
-        text (g, "MIDI", roundToInt (midiPill.getX()), 10, 48, 24, t.mod, 10.2f, true);
-    }
-
     g.setColour (rgb (0x0c1118).withAlpha (0.84f));
     g.fillRoundedRectangle (scalePillBounds.toFloat(), 11.0f);
     g.setColour (rgb (0x364454).withAlpha (0.8f));
@@ -2173,13 +2194,6 @@ void Observatory::drawStage (Graphics& g)
     text (g, String (range, range < 10.0f ? 1 : 0) + " m",
           scalePillBounds.getX() + 4, scalePillBounds.getY(), scalePillBounds.getWidth() - 8, scalePillBounds.getHeight(),
           t.digits, 11.5f, true);
-
-    // 6. Footer hints
-    text (g, dome ? "3D VIEW   /   DRAG HANDLES (SHIFT = Y)   /   DRAG SPACE TO ORBIT   /   WHEEL TO ZOOM"
-                  : "2D VIEW (XZ)   /   DRAG HANDLES (SHIFT = Y)   /   WHEEL TO ZOOM",
-          18, stageH - 28, 620, 20, dim.withAlpha (0.75f), 10.3f, true, Justification::centredLeft);
-    text (g, "RIGHT-CLICK KNOBS FOR MIDI LEARN", stageW - 236, stageH - 28, 222, 20,
-          dim.withAlpha (0.62f), 10.0f, true, Justification::centredRight);
 }
 
 //==============================================================================
@@ -2192,7 +2206,6 @@ void Observatory::drawMeters (Graphics& g)
     const auto& fmt = orbitalis::getOutputFormatInfo (visual.outputFormat);
     const auto dim = rgb (0x92a4b8);
 
-    // --- Top: Distance (dB) & Air Absorption (kHz) Response Plot ---
     text (g, "DIST (dB)", 1072, 6, 100, 18, t.accent, 10.8f, true, Justification::centredLeft);
     text (g, "AIR (kHz)", 1244, 6, 98, 18, t.mod, 10.8f, true, Justification::centredRight);
 
@@ -2203,7 +2216,6 @@ void Observatory::drawMeters (Graphics& g)
     const float ceiling = maximumCutoffForRate (audioProcessor.getSampleRate());
     const float ceilingKHz = ceiling * 0.001f;
 
-    // Plot grid + Left Y (dB) + Right Y (kHz) ticks
     const int dbTicks[] { 0, -20, -40, -60 };
     for (int i = 0; i < 4; ++i)
     {
@@ -2212,17 +2224,14 @@ void Observatory::drawMeters (Graphics& g)
         g.setColour (rgb (0x1c2530));
         g.drawHorizontalLine (y, float (plot.getX()), float (plot.getRight()));
 
-        // Left Y-axis: Distance Attenuation (dB)
         text (g, String (dbTicks[i]), 1068, y - 7, 30, 14, t.accent.withAlpha (0.82f), 9.5f, true, Justification::centredRight);
 
-        // Right Y-axis: Air Cutoff (kHz)
         const float khz = jmax (0.2f, ceilingKHz * (1.0f - frac));
         const String khzLabel = khz >= 10.0f ? String (roundToInt (khz)) + "k"
                                              : String (khz, 1) + "k";
         text (g, khzLabel, plot.getRight() + 4, y - 7, 36, 14, t.mod.withAlpha (0.85f), 9.5f, true, Justification::centredLeft);
     }
 
-    // X-axis grid & Distance ticks (0..40 m)
     for (int i = 0; i <= 4; ++i)
     {
         const int x = plot.getX() + roundToInt (float (plot.getWidth()) * float (i) / 4.0f);
@@ -2235,7 +2244,6 @@ void Observatory::drawMeters (Graphics& g)
     g.setColour (rgb (0x2f3b49));
     g.drawRect (plot);
 
-    // Distance Gain & Air Cutoff Curves
     const float distSlope = float (knobs[kDistanceGain].getValue());
     const float airAmt    = float (knobs[kAir].getValue() * 0.01);
 
@@ -2255,7 +2263,6 @@ void Observatory::drawMeters (Graphics& g)
         g.strokePath (curve, PathStrokeType (1.7f));
     }
 
-    // Live distance cursor + curve intersection dots
     const float clampedDist = jlimit (0.0f, 40.0f, visual.distance);
     const float cursorX = float (plot.getX()) + (clampedDist / 40.0f) * float (plot.getWidth());
     g.setColour (Colours::white.withAlpha (0.75f));
@@ -2268,20 +2275,17 @@ void Observatory::drawMeters (Graphics& g)
     g.setColour (t.mod);
     g.fillEllipse (cursorX - 3.0f, liveAirY - 3.0f, 6.0f, 6.0f);
 
-    // Divider
     g.setColour (rgb (0x2f3946));
     g.drawHorizontalLine (158, float (stageW), 1348.0f);
 
-    // --- Bottom: Continuous Gradient Output Meter ---
     text (g, "OUTPUT (dBFS)", 1072, 164, 118, 20, dim, 10.8f, true, Justification::centredLeft);
     text (g, "BED",    1224, 164, 38, 20, rgb (0x34d399), 10.5f, true);
     text (g, "HEIGHT", 1266, 164, 62, 20, rgb (0x38bdf8), 10.5f, true);
 
     constexpr int meterTop = 192;
     constexpr int meterHeight = 274;
-    constexpr int meterBottom = meterTop + meterHeight; // 466
+    constexpr int meterBottom = meterTop + meterHeight;
 
-    // dBFS scale labels & faint horizontal guide lines
     for (int d : { 0, -6, -12, -18, -36, -60 })
     {
         const float frac = norm (float (d));
@@ -2291,7 +2295,6 @@ void Observatory::drawMeters (Graphics& g)
         text (g, String (d), 1068, y - 6, 28, 12, dim.withAlpha (0.85f), 9.6f, true, Justification::centredRight);
     }
 
-    // Continuous smooth gradient bars for 16 output channels
     ColourGradient bedGrad (rgb (0x059669), 0.0f, float (meterBottom),
                             rgb (0xef4444), 0.0f, float (meterTop), false);
     bedGrad.addColour (0.55, rgb (0x10b981));
@@ -2314,7 +2317,6 @@ void Observatory::drawMeters (Graphics& g)
             if (fmt.speakers[size_t (n)].channel == i)
                 sp = &fmt.speakers[size_t (n)];
 
-        // Recessed bar track
         g.setColour (sp != nullptr ? rgb (0x121922) : rgb (0x0b0f15));
         g.fillRoundedRectangle (float (x), float (meterTop), float (barW), float (meterHeight), 2.0f);
 
@@ -2331,7 +2333,6 @@ void Observatory::drawMeters (Graphics& g)
             g.fillRoundedRectangle (float (x), float (meterTop), float (barW), float (meterHeight), 2.0f);
         }
 
-        // Peak hold hairline
         if (peaks[size_t (i)] > 0.01f)
         {
             const int peakY = meterBottom - roundToInt (jlimit (0.0f, 1.0f, peaks[size_t (i)]) * float (meterHeight));
@@ -2339,7 +2340,6 @@ void Observatory::drawMeters (Graphics& g)
             g.fillRect (x, jmax (meterTop, peakY - 1), barW, 2);
         }
 
-        // Clip LED cap at top when hitting >= -0.5 dBFS
         if (clipHold[size_t (i)] > 0)
         {
             g.setColour (rgb (0xff3b30));
@@ -2352,7 +2352,7 @@ void Observatory::drawMeters (Graphics& g)
 }
 
 //==============================================================================
-// Stage Mouse & Wheel Interactions (StageViewport local coordinates)
+// Stage Mouse & Wheel Interactions (Fixed 3D Orbit + FREE / ELEV / PLAN Drag)
 //==============================================================================
 void Observatory::stageMouseWheel (const MouseEvent& e, const MouseWheelDetails& w)
 {
@@ -2361,10 +2361,9 @@ void Observatory::stageMouseWheel (const MouseEvent& e, const MouseWheelDetails&
     if (std::abs (w.deltaY) < 1.0e-5f)
         return;
 
-    // Smooth multiplicative zoom in [2m .. 100m]
     const float factor = std::pow (0.88f, w.deltaY * 4.5f);
     range = jlimit (2.0f, 100.0f, range * factor);
-    stageView.repaint();
+    invalidateStageBg();
 }
 
 void Observatory::stageMouseDoubleClick (const MouseEvent& e)
@@ -2372,7 +2371,7 @@ void Observatory::stageMouseDoubleClick (const MouseEvent& e)
     if (scalePillBounds.contains (e.getPosition()))
     {
         range = 10.0f;
-        stageView.repaint();
+        invalidateStageBg();
     }
 }
 
@@ -2383,7 +2382,6 @@ int Observatory::hitTestStageHandle (Point p) const
                                  float (knobs[kCenterY].getValue()));
     const auto rHandle = radiusHandlePoint();
 
-    // Generous 24px hit radius so grabbing Center, Radius, and Force handles feels effortless
     float best = 24.0f;
     int hit = -1;
     auto candidate = [&] (int target, float d)
@@ -2445,14 +2443,17 @@ void Observatory::stageMouseDown (const MouseEvent& e)
 
     drag = hitTestStageHandle (e.position);
     draggingElevation = e.mods.isShiftDown();
-    dragStartMouseY = e.position.y;
+    dragStartMouse = e.position;
 
-    // Empty space in 3D orbits camera
+    // Empty space in 3D orbits camera (Free: yaw+pitch; Elev: horizontal yaw only; Plan: locked top-down)
     if (drag == -1 && dome)
     {
-        drag = -4;
-        oldYaw = yaw;
-        oldPitch = pitch;
+        if (camMode != Camera3DMode::plan)
+        {
+            drag = -4;
+            oldYaw = yaw;
+            oldPitch = pitch;
+        }
         return;
     }
 
@@ -2465,20 +2466,26 @@ void Observatory::stageMouseDown (const MouseEvent& e)
         const auto& m = workingStack.modifiers[size_t (drag)];
         if (m.type == MT::wind)
         {
+            dragStartX = m.velocityX;
             dragStartY = dragPlaneY = m.velocityY;
+            dragStartZ = m.velocityZ;
             beginForceAxisGesture (drag, 0);
             beginForceAxisGesture (drag, 1);
             beginForceAxisGesture (drag, 2);
         }
         else if (m.type == MT::vortex)
         {
+            dragStartX = m.vortexCenterX;
             dragStartY = dragPlaneY = 0.0f;
+            dragStartZ = m.vortexCenterZ;
             beginForceAxisGesture (drag, 0);
             beginForceAxisGesture (drag, 2);
         }
         else if (m.type == MT::tether)
         {
+            dragStartX = m.tetherAnchorX;
             dragStartY = dragPlaneY = m.tetherAnchorY;
+            dragStartZ = m.tetherAnchorZ;
             beginForceAxisGesture (drag, 0);
             beginForceAxisGesture (drag, 1);
             beginForceAxisGesture (drag, 2);
@@ -2486,7 +2493,9 @@ void Observatory::stageMouseDown (const MouseEvent& e)
     }
     else if (drag == -2)
     {
+        dragStartX = float (knobs[kCenterX].getValue());
         dragStartY = dragPlaneY = float (knobs[kCenterY].getValue());
+        dragStartZ = float (knobs[kCenterZ].getValue());
         param ("centerX").beginChangeGesture();
         param ("centerY").beginChangeGesture();
         param ("centerZ").beginChangeGesture();
@@ -2505,25 +2514,35 @@ void Observatory::stageMouseDrag (const MouseEvent& e)
 
     if (drag == -4)
     {
-        yaw = oldYaw + float (e.getDistanceFromDragStartX()) * 0.009f;
-        pitch = jlimit (0.08f, 1.25f, oldPitch - float (e.getDistanceFromDragStartY()) * 0.007f);
-        stageView.repaint();
+        // Natural non-inverted horizontal orbit: dragging right rotates scene right!
+        yaw = oldYaw - float (e.getDistanceFromDragStartX()) * 0.009f;
+        if (camMode == Camera3DMode::free)
+        {
+            pitch = jlimit (0.08f, 1.35f, oldPitch - float (e.getDistanceFromDragStartY()) * 0.007f);
+            savedFreeYaw = yaw;
+            savedFreePitch = pitch;
+        }
+        invalidateStageBg();
         return;
     }
 
-    // Allow toggling Shift mid-drag cleanly without jumping
     const bool shiftNow = e.mods.isShiftDown();
     if (shiftNow != draggingElevation)
     {
         draggingElevation = shiftNow;
-        dragStartMouseY = e.position.y;
+        dragStartMouse = e.position;
         if (drag == -2)
+        {
+            dragStartX = float (knobs[kCenterX].getValue());
             dragStartY = dragPlaneY = float (knobs[kCenterY].getValue());
+            dragStartZ = float (knobs[kCenterZ].getValue());
+        }
         else if (drag >= 0 && drag < workingStack.count)
         {
             const auto& m = workingStack.modifiers[size_t (drag)];
-            dragStartY = dragPlaneY = (m.type == MT::wind ? m.velocityY
-                                      : (m.type == MT::tether ? m.tetherAnchorY : 0.0f));
+            dragStartX = (m.type == MT::wind ? m.velocityX : (m.type == MT::tether ? m.tetherAnchorX : m.vortexCenterX));
+            dragStartY = dragPlaneY = (m.type == MT::wind ? m.velocityY : (m.type == MT::tether ? m.tetherAnchorY : 0.0f));
+            dragStartZ = (m.type == MT::wind ? m.velocityZ : (m.type == MT::tether ? m.tetherAnchorZ : m.vortexCenterZ));
         }
     }
 
@@ -2533,11 +2552,25 @@ void Observatory::stageMouseDrag (const MouseEvent& e)
         p.setValueNotifyingHost (p.convertTo0to1 (value));
     };
 
+    // Dedicated 1:1 Elevation View dragging (up/down = Y height, left/right = screen horizontal axis)
+    const bool inElevMode = (dome && camMode == Camera3DMode::elevation);
+    const float u3d = stageScale3D();
+    const float cYaw = std::cos (yaw);
+    const float sYaw = std::sin (yaw);
+
     if (drag == -2)
     {
-        if (draggingElevation)
+        if (inElevMode)
         {
-            const float nextY = jlimit (-20.0f, 20.0f, dragStartY - (e.position.y - dragStartMouseY) * elevationPerPixel());
+            const float dH = (e.position.x - dragStartMouse.x) / u3d;
+            const float dY = -(e.position.y - dragStartMouse.y) / u3d;
+            setParamValue ("centerX", jlimit (-20.0f, 20.0f, dragStartX + cYaw * dH));
+            setParamValue ("centerY", jlimit (-20.0f, 20.0f, dragStartY + dY));
+            setParamValue ("centerZ", jlimit (-20.0f, 20.0f, dragStartZ - sYaw * dH));
+        }
+        else if (draggingElevation)
+        {
+            const float nextY = jlimit (-20.0f, 20.0f, dragStartY - (e.position.y - dragStartMouse.y) * elevationPerPixel());
             dragPlaneY = nextY;
             setParamValue ("centerY", nextY);
         }
@@ -2550,18 +2583,46 @@ void Observatory::stageMouseDrag (const MouseEvent& e)
     }
     else if (drag == -3)
     {
-        const auto xz = unprojectToPlaneY (e.position, dragPlaneY);
-        const float r = xz.getDistanceFrom ({ float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()) });
-        setParamValue ("radius", jlimit (0.0f, 20.0f, r));
+        if (inElevMode)
+        {
+            const auto centreScreen = project (float (knobs[kCenterX].getValue()),
+                                               float (knobs[kCenterZ].getValue()),
+                                               float (knobs[kCenterY].getValue()));
+            const float r = std::abs (e.position.x - centreScreen.x) / u3d;
+            setParamValue ("radius", jlimit (0.0f, 20.0f, r));
+        }
+        else
+        {
+            const auto xz = unprojectToPlaneY (e.position, dragPlaneY);
+            const float r = xz.getDistanceFrom ({ float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()) });
+            setParamValue ("radius", jlimit (0.0f, 20.0f, r));
+        }
     }
     else if (drag >= 0 && drag < workingStack.count)
     {
         auto& m = workingStack.modifiers[size_t (drag)];
         const float maxValue = (m.type == MT::wind) ? 50.0f : 20.0f;
 
-        if (draggingElevation && (m.type == MT::wind || m.type == MT::tether))
+        if (inElevMode)
         {
-            const float nextY = jlimit (-maxValue, maxValue, dragStartY - (e.position.y - dragStartMouseY) * elevationPerPixel());
+            const float dH = (e.position.x - dragStartMouse.x) / u3d;
+            const float dY = -(e.position.y - dragStartMouse.y) / u3d;
+            const float nx = jlimit (-maxValue, maxValue, dragStartX + cYaw * dH);
+            const float nz = jlimit (-maxValue, maxValue, dragStartZ - sYaw * dH);
+            setModifierFieldValue (0, nx);
+            setModifierFieldValue (m.type == MT::vortex ? 1 : 2, nz);
+            setForceAxisValue (drag, 0, nx);
+            setForceAxisValue (drag, 2, nz);
+            if (m.type == MT::wind || m.type == MT::tether)
+            {
+                const float ny = jlimit (-maxValue, maxValue, dragStartY + dY);
+                setModifierFieldValue (1, ny);
+                setForceAxisValue (drag, 1, ny);
+            }
+        }
+        else if (draggingElevation && (m.type == MT::wind || m.type == MT::tether))
+        {
+            const float nextY = jlimit (-maxValue, maxValue, dragStartY - (e.position.y - dragStartMouse.y) * elevationPerPixel());
             dragPlaneY = nextY;
             setModifierFieldValue (1, nextY);
             setForceAxisValue (drag, 1, nextY);
@@ -2623,16 +2684,16 @@ void Observatory::stageMouseUp (const MouseEvent&)
 //==============================================================================
 void Observatory::mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w)
 {
-    if (! poolDeckActive && Rectangle<int> (462, 618, 522, 38).contains (e.getPosition()))
+    if (Rectangle<int> (462, 618, 522, 38).contains (e.getPosition()))
     {
         firstSlot = jlimit (0, jmax (0, workingStack.count - 4), firstSlot + (w.deltaX + w.deltaY < 0.0f ? 1 : -1));
-        repaint (452, 618, 542, 38);
+        invalidateFaceplate();
     }
 }
 
 void Observatory::mouseDown (const MouseEvent& e)
 {
-    if (! poolDeckActive && Rectangle<int> (485, 620, 476, 34).contains (e.getPosition()))
+    if (Rectangle<int> (485, 620, 476, 34).contains (e.getPosition()))
     {
         const int i = firstSlot + (e.x - 485) / 119;
         if (i >= workingStack.count)
@@ -2662,7 +2723,7 @@ void Observatory::mouseDown (const MouseEvent& e)
         {
             selectedModifierIndex = i;
             updateModifierControls();
-            repaint (452, 618, 542, 38);
+            invalidateFaceplate();
         }
     }
 }
@@ -2712,12 +2773,10 @@ void OrbitalisAudioProcessorEditor::resized()
     if (scale <= 0.0f)
         return;
 
-    // Avoid redundant setTransform() churn & ensure exact Identity at 100% scale.
-    if (std::abs (scale - appliedScale) > 1.0e-4f)
+    if (std::abs (scale - appliedScale) > 0.002f)
     {
         appliedScale = scale;
-        panel.setBounds (0, 0, 1360, 840);
-        if (std::abs (scale - 1.0f) < 1.0e-4f)
+        if (std::abs (scale - 1.0f) < 0.002f)
             panel.setTransform (AffineTransform {});
         else
             panel.setTransform (AffineTransform::scale (scale));
