@@ -432,6 +432,8 @@ void OrbitalisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
 
 
     motion.setControls (readControls());
+    acoustic.setInterpolationQuality (
+        static_cast<orbitalis::DopplerQuality> (dopplerQuality.load (std::memory_order_relaxed)));
     if(resetRequested.exchange(false)) motion.resetFieldState();
     const bool frozen=freeze->get();
     const auto routing = orbitalis::effectiveInputMode (inputMode->getIndex(), inputBuffer.getNumChannels());
@@ -598,13 +600,11 @@ std::uint32_t OrbitalisAudioProcessor::getModifierStackRevision() const noexcept
     return modifierStackRevision.load (std::memory_order_acquire);
 }
 
-void OrbitalisAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+std::unique_ptr<juce::XmlElement> OrbitalisAudioProcessor::createStateXml() const
 {
-    destData.reset();
+    auto state = std::make_unique<juce::XmlElement> ("Orbitalis");
 
-    juce::XmlElement state ("Orbitalis");
-
-    state.setAttribute ("version", 9);
+    state->setAttribute ("version", 9);
     // JUCE's normalised float round trip can perturb an exact zero.
     // All float controls use decimal steps with at most three places.
     const auto stored = [] (const juce::AudioParameterFloat* param)
@@ -613,30 +613,30 @@ void OrbitalisAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         return std::abs (rounded) < 0.5 ? 0.0 : rounded / 1000.;
     };
     for (auto* parameter : fieldParams)
-        state.setAttribute (parameter->paramID, stored (parameter));
-    state.setAttribute("freeze",freeze->get());
-    state.setAttribute("inputMode",inputMode->getIndex());
-    state.setAttribute ("azimuth", stored (azimuthParameter));
-    state.setAttribute ("orbitRate", stored (orbitRateParameter));
-    state.setAttribute ("radius", stored (radiusParameter));
-    state.setAttribute ("centerX", stored (centerXParameter));
-    state.setAttribute ("centerY", stored (centerYParameter));
-    state.setAttribute ("centerZ", stored (centerZParameter));
-    state.setAttribute ("doppler", stored (dopplerParameter));
-    state.setAttribute ("distanceGain", stored (distanceGainParameter));
-    state.setAttribute ("air", stored (airParameter));
-    state.setAttribute ("energyMode", energyModeParameter->getIndex());
-    state.setAttribute ("energyThreshold", stored (energyThresholdParameter));
-    state.setAttribute ("energyAttack", stored (energyAttackParameter));
-    state.setAttribute ("energyRelease", stored (energyReleaseParameter));
-    state.setAttribute ("particles", particleCountParameter->get());
-    state.setAttribute ("spread", stored (spreadParameter));
-    state.setAttribute ("orbitSpread", stored (orbitSpreadParameter));
-    state.setAttribute ("timeSpread", stored (timeSpreadParameter));
-    state.setAttribute ("levelSpread", stored (levelSpreadParameter));
+        state->setAttribute (parameter->paramID, stored (parameter));
+    state->setAttribute("freeze",freeze->get());
+    state->setAttribute("inputMode",inputMode->getIndex());
+    state->setAttribute ("azimuth", stored (azimuthParameter));
+    state->setAttribute ("orbitRate", stored (orbitRateParameter));
+    state->setAttribute ("radius", stored (radiusParameter));
+    state->setAttribute ("centerX", stored (centerXParameter));
+    state->setAttribute ("centerY", stored (centerYParameter));
+    state->setAttribute ("centerZ", stored (centerZParameter));
+    state->setAttribute ("doppler", stored (dopplerParameter));
+    state->setAttribute ("distanceGain", stored (distanceGainParameter));
+    state->setAttribute ("air", stored (airParameter));
+    state->setAttribute ("energyMode", energyModeParameter->getIndex());
+    state->setAttribute ("energyThreshold", stored (energyThresholdParameter));
+    state->setAttribute ("energyAttack", stored (energyAttackParameter));
+    state->setAttribute ("energyRelease", stored (energyReleaseParameter));
+    state->setAttribute ("particles", particleCountParameter->get());
+    state->setAttribute ("spread", stored (spreadParameter));
+    state->setAttribute ("orbitSpread", stored (orbitSpreadParameter));
+    state->setAttribute ("timeSpread", stored (timeSpreadParameter));
+    state->setAttribute ("levelSpread", stored (levelSpreadParameter));
 
     const auto stack = getModifierStack();
-    auto* modifiers = state.createNewChildElement ("Modifiers");
+    auto* modifiers = state->createNewChildElement ("Modifiers");
     modifiers->setAttribute ("nextId", stack.nextId);
 
     for (int i = 0; i < stack.count; ++i)
@@ -689,22 +689,25 @@ void OrbitalisAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         }
     }
 
-    copyXmlToBinary (state, destData);
+    return state;
 }
 
-void OrbitalisAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+void OrbitalisAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (data == nullptr || sizeInBytes <= 0)
-        return;
+    destData.reset();
+    if (auto state = createStateXml())
+        copyXmlToBinary (*state, destData);
+}
 
-    auto state = getXmlFromBinary (data, sizeInBytes);
-
-    if (state == nullptr || ! state->hasTagName ("Orbitalis"))
-        return;
+bool OrbitalisAudioProcessor::loadStateXml (const juce::XmlElement& stateRef)
+{
+    const auto* state = &stateRef;
+    if (! state->hasTagName ("Orbitalis"))
+        return false;
 
     const int version = state->getIntAttribute ("version", 0);
     if (version < 1 || version > 9)
-        return;
+        return false;
 
 
     setMotionFrozen(state->getBoolAttribute("freeze",false));
@@ -880,6 +883,17 @@ void OrbitalisAudioProcessor::setStateInformation (const void* data, int sizeInB
     }
 
     setModifierStack (stack);
+    return true;
+}
+
+void OrbitalisAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    if (data == nullptr || sizeInBytes <= 0)
+        return;
+
+    auto state = getXmlFromBinary (data, sizeInBytes);
+    if (state != nullptr)
+        loadStateXml (*state);
 }
 
 bool OrbitalisAudioProcessor::isBusesLayoutSupported (const juce::AudioProcessor::BusesLayout& layouts) const

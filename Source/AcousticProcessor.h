@@ -4,6 +4,7 @@
 namespace orbitalis {
 // Stable host/UI choice indices. Mono inputs always use channel one.
 enum class InputMode : int { mono = 0, sum = 1, split = 2 };
+enum class DopplerQuality : int { linear = 0, cubic = 1, high = 2 };
 
 constexpr InputMode effectiveInputMode (int index, int channels) noexcept
 {
@@ -20,6 +21,8 @@ public:
         float smoothedAirGain=1, smoothedAirCutoff=20000, airLowpassState1=0, airLowpassState2=0;
     };
     void prepare(double rate);
+    void setInterpolationQuality (DopplerQuality q) noexcept { quality = q; }
+    DopplerQuality getInterpolationQuality() const noexcept { return quality; }
     void reset(int i) { voices[static_cast<std::size_t>(i)]={}; }
     const Voice& meter(int i) const { return voices[static_cast<std::size_t>(i)]; }
     // Returns the detector peak of the routed input.
@@ -34,5 +37,6 @@ private:
     double currentSampleRate=48000, pole=0;
     std::array<float,17> gainBlend {}, cutoffBlend {};
     float maximumAirCutoff=0;
+    DopplerQuality quality = DopplerQuality::cubic;
 };
 }

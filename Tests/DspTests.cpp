@@ -83,6 +83,24 @@ int main()
         float y=audio.process(0,0,0,1.5f,0,0);
         if(i==5) require(std::abs(y-42.875f)<1e-5,"cubic interpolation");
     }
+    // Verify Linear and 6-tap High Doppler interpolation modes
+    audio.prepare(48000);
+    audio.setInterpolationQuality(DopplerQuality::linear);
+    for(int i=0;i<=4;++i)
+    {
+        audio.push(float(i*2),0,InputMode::mono);
+        float y=audio.process(0,0,0,1.5f,0,0);
+        if(i==4) require(std::abs(y-5.0f)<1e-5,"linear interpolation");
+    }
+    audio.prepare(48000);
+    audio.setInterpolationQuality(DopplerQuality::high);
+    for(int i=0;i<=8;++i)
+    {
+        audio.push(float(i*i*i),0,InputMode::mono);
+        float y=audio.process(0,0,0,2.5f,0,0);
+        if(i==8) require(std::abs(y-166.375f)<1e-4,"high 6-tap interpolation");
+    }
+    audio.setInterpolationQuality(DopplerQuality::cubic);
     MotionEngine motion;
     motion.prepare(48000);
     motion.updateVoiceOffsets(16,0,0,0,0,false);

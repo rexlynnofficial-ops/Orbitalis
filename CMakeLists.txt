@@ -45,8 +45,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../aax-sdk-2-10-0")
 elseif(ORBITALIS_ENABLE_AAX)
     message(FATAL_ERROR "Missing ../aax-sdk-2-10-0")
 endif()
+juce_add_binary_data(OrbitalisAssets
+    SOURCES
+        Source/Assets/G14Studio.svg)
+set_target_properties(OrbitalisAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+
 juce_add_plugin(Orbitalis
-    COMPANY_NAME "CaLog Audio"
+    COMPANY_NAME "G14 Sound"
     BUNDLE_ID "com.orbitalis.orbitalis"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
@@ -74,6 +79,7 @@ target_compile_definitions(Orbitalis PRIVATE
 
 target_link_libraries(Orbitalis
     PRIVATE
+        OrbitalisAssets
         juce::juce_audio_utils
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)

@@ -39,6 +39,17 @@ public:
 
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
+    std::unique_ptr<juce::XmlElement> createStateXml() const;
+    bool loadStateXml (const juce::XmlElement&);
+
+    void setDopplerQuality (int qualityIndex) noexcept
+    {
+        dopplerQuality.store (juce::jlimit (0, 2, qualityIndex), std::memory_order_relaxed);
+    }
+    int getDopplerQuality() const noexcept
+    {
+        return dopplerQuality.load (std::memory_order_relaxed);
+    }
 
     bool isBusesLayoutSupported (const juce::AudioProcessor::BusesLayout&) const override;
 
@@ -84,6 +95,7 @@ private:
     orbitalis::MotionEngine::Controls readControls() const;
     orbitalis::MotionEngine motion;
     orbitalis::AcousticProcessor acoustic;
+    std::atomic<int> dopplerQuality { 1 };
     std::atomic<bool> resetRequested {false};
     juce::AudioParameterChoice* inputMode=nullptr;
     juce::AudioParameterBool* freeze=nullptr;

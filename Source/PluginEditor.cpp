@@ -1,11 +1,35 @@
 #include "PluginEditor.h"
 #include "AcousticModel.h"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 
 using namespace juce;
 using namespace orbitalis::ui;
-using MT=orbitalis::ModifierType;
+using MT = orbitalis::ModifierType;
+
 namespace
 {
+    enum KnobIndex : int
+    {
+        kAzimuth = 0,
+        kOrbitRate,
+        kCenterX,
+        kCenterY,
+        kCenterZ,
+        kRadius,
+        kSpread,
+        kOrbitSpread,
+        kTimeSpread,
+        kLevelSpread,
+        kDoppler,
+        kDistanceGain,
+        kAir,
+        kEnergyThreshold,
+        kEnergyAttack,
+        kEnergyRelease
+    };
+
     struct ModifierParameterSpec
     {
         const char* label;
@@ -60,11 +84,11 @@ namespace
 
     const ModifierTypeSpec& modifierTypeSpec (orbitalis::ModifierType type)
     {
-        static const ModifierTypeSpec wind { "Wind", "Wind", windParameterSpecs.data(), 6 };
-        static const ModifierTypeSpec vortex { "Vortex", "Vortex", vortexParameterSpecs.data(), 6 };
-        static const ModifierTypeSpec tether { "Tether", "Tether", tetherParameterSpecs.data(), 5 };
-        static const ModifierTypeSpec turbulence { "Turbulence", "Turb", turbulenceParameterSpecs.data(), 2 };
-        static const ModifierTypeSpec random { "Random", "Random", randomParameterSpecs.data(), 2 };
+        static const ModifierTypeSpec wind       { "Wind",       "Wind",   windParameterSpecs.data(), 6 };
+        static const ModifierTypeSpec vortex     { "Vortex",     "Vortex", vortexParameterSpecs.data(), 6 };
+        static const ModifierTypeSpec tether     { "Tether",     "Tether", tetherParameterSpecs.data(), 5 };
+        static const ModifierTypeSpec turbulence { "Turbulence", "Turb",   turbulenceParameterSpecs.data(), 2 };
+        static const ModifierTypeSpec random     { "Random",     "Random", randomParameterSpecs.data(), 2 };
 
         switch (type)
         {
@@ -74,197 +98,651 @@ namespace
             case orbitalis::ModifierType::turbulence: return turbulence;
             case orbitalis::ModifierType::random:     return random;
         }
-
         return wind;
     }
 
-constexpr MT kinds[]{MT::vortex,MT::wind,MT::tether,MT::turbulence,MT::random};
-Colour tone(MT m)
-{
-    switch(m)
+    constexpr MT kinds[] { MT::vortex, MT::wind, MT::tether, MT::turbulence, MT::random };
+
+    Colour tone (MT m)
     {
-        case MT::vortex:return rgb(0xb8a0ff);
-        case MT::wind:return rgb(0x56d6ff);
-        case MT::tether:return rgb(0xffb954);
-        case MT::turbulence:return rgb(0x69e2b2);
-        case MT::random:return rgb(0xff8693);
-    }
-    return Colours::white;
-}
-PropertiesFile::Options options()
-{
-    PropertiesFile::Options o;
-    o.applicationName="Orbitalis";o.folderName="CaLog Audio";
-    o.filenameSuffix="settings";o.osxLibrarySubFolder="Application Support";
-    return o;
-}
-struct FieldPanel final : Component
-{
-    std::array<Encoder,5> enc;
-    explicit FieldPanel(OrbitalisAudioProcessor& p)
-    {
-        const char* labels[]={"Range","Direction","Focus","Drag","Speed"};
-        for(size_t i=0;i<enc.size();++i)
+        switch (m)
         {
-            auto& e=enc[i];auto& par=p.fieldParameter(int(i));
-            e.caption=labels[i];e.bind(par);e.unit=" "+par.getLabel();
-            addAndMakeVisible(e);e.setBounds(6+int(i)*94,10,94,114);
+            case MT::vortex:     return rgb (0xb8a0ff);
+            case MT::wind:       return rgb (0x56d6ff);
+            case MT::tether:     return rgb (0xffb954);
+            case MT::turbulence: return rgb (0x69e2b2);
+            case MT::random:     return rgb (0xff8693);
         }
-        setSize(482,134);
+        return Colours::white;
     }
-    Skin panelSkin;
-    ~FieldPanel() override {setLookAndFeel(nullptr);}
-    void paint(Graphics& g) override {metal(g,getLocalBounds(),panelSkin.t);}
-};
-float db(float v){return Decibels::gainToDecibels(v,-60.f);}
-float norm(float v){return jlimit(0.f,1.f,1.f+v/60.f);}
-}
-Observatory::Param& Observatory::param(const String& id)
-{
-    for(auto* p:audioProcessor.getParameters())
-        if(auto* r=dynamic_cast<Param*>(p);r&&r->paramID==id)return *r;
-    jassertfalse;std::terminate();
-}
-void Observatory::setTheme(int i,bool save)
-{
-    theme=jlimit(0,3,i);skin.apply(theme);
-    themeName.setButtonText(skin.t.name);
-    for(int n=0;n<4;++n)dots[size_t(n)].setToggleState(theme==n,dontSendNotification);
-    sendLookAndFeelChange();repaint();
-    if(save)
+
+    struct FieldPanel final : Component
     {
-        PropertiesFile settings(options());
-        settings.setValue("theme",theme);settings.saveIfNeeded();
-    }
-}
-void Observatory::load(int i)
-{
-    preset=(i+6)%6;
-    audioProcessor.loadFactory(preset);
-    factory.setButtonText(audioProcessor.factoryNames()[preset]);
-    selectedModifierIndex=-1;loadStackFromProcessor();history.clear();waves.clear();
-}
-Observatory::Observatory(OrbitalisAudioProcessor& p):audioProcessor(p)
-{
-    setOpaque(true);setLookAndFeel(&skin);
-    auto button=[this](TextButton& b,String name,int x,int y,int w,int h,std::function<void()> click)
-    {
-        addAndMakeVisible(b);b.setBounds(x,y,w,h);b.setButtonText(name);b.onClick=std::move(click);
+        std::array<Encoder, 5> enc;
+        explicit FieldPanel (OrbitalisAudioProcessor& p)
+        {
+            const char* labels[] { "Range", "Direction", "Focus", "Drag", "Speed" };
+            for (size_t i = 0; i < enc.size(); ++i)
+            {
+                auto& e = enc[i];
+                auto& par = p.fieldParameter (int (i));
+                e.caption = labels[i];
+                e.bind (par);
+                e.unit = " " + par.getLabel();
+                addAndMakeVisible (e);
+                e.setBounds (6 + int (i) * 94, 10, 94, 114);
+            }
+            setSize (482, 134);
+        }
+        Skin panelSkin;
+        ~FieldPanel() override { setLookAndFeel (nullptr); }
+        void paint (Graphics& g) override { metal (g, getLocalBounds(), panelSkin.t); }
     };
-    button(zoom,"100%",249,12,47,20,[this]{
-        showChoices(zoom,{"75%","85%","100%","115%","125%"},[this](int i){
-            constexpr int sizes[]{75,85,100,115,125};if(resizePercent)resizePercent(sizes[i]);});
-    });
-    button(prev,String::fromUTF8("◀"),316,8,26,28,[this]{load(preset<0?5:preset-1);});
-    button(factory,"Factory Presets",342,8,204,28,[this]{
-        showChoices(factory,audioProcessor.factoryNames(),[this](int i){load(i);});
-    });
-    factory.getProperties().set("display",true);
-    button(next,String::fromUTF8("▶"),546,8,26,28,[this]{load(preset+1);});
-    const char* viewNames[]{"2D CAD","3D DOME","WAVE"};
-    const char* inputNames[]{"CH1","SUM","SPLIT"};
-    for(int i=0;i<3;++i)
-    {
-        button(views[size_t(i)],viewNames[i],592+58*i,12,58,20,[this,i]{
-            if(i==2){waves.clear();return;}
-            dome=i==1;views[0].setToggleState(!dome,dontSendNotification);views[1].setToggleState(dome,dontSendNotification);
-        });
-        button(inputs[size_t(i)],inputNames[i],786+43*i,12,43,20,[this,i]{input->setValueAsCompleteGesture(float(i));});
-    }
-    views[0].setToggleState(true,dontSendNotification);
-    views[2].setClickingTogglesState(true);views[2].setToggleState(true,dontSendNotification);
-    input=std::make_unique<ParameterAttachment>(param("inputMode"),[this](float v){
-        for(int i=0;i<3;++i)inputs[size_t(i)].setToggleState(i==roundToInt(v),dontSendNotification);
-    });input->sendInitialUpdate();
-    button(zero,"ZERO",935,8,70,28,[this]{audioProcessor.requestResetFieldState();history.clear();waves.clear();});
-    button(freeze,"FREEZE",1011,8,82,28,{});
-    for(auto* b:{&zero,&freeze})b->getProperties().set("action",true);
-    freeze.setClickingTogglesState(true);
-    freezeBinding=std::make_unique<ButtonParameterAttachment>(param("freeze"),freeze);
-    button(themeName,"",1113,9,111,26,[this]{setTheme((theme+1)%4);});
-    for(int i=0;i<4;++i)
-    {
-        auto& b=dots[size_t(i)];button(b,"",1227+i*23,9,23,26,[this,i]{setTheme(i);});
-        b.getProperties().set("dot",i);b.setName(themes[i].name);b.setTooltip(themes[i].name);
-    }
-    for(int i=0;i<5;++i)
-    {
-        constexpr int scales[]{5,10,20,50,100};
-        button(ranges[size_t(i)],String(scales[i])+"m",870+40*i,65,40,20,[this,i]{
-            constexpr int values[]{5,10,20,50,100};range=float(values[i]);
-            for(int j=0;j<5;++j)ranges[size_t(j)].setToggleState(i==j,dontSendNotification);
-        });
-        auto& b=add[size_t(i)];const auto kind=kinds[i];
-        button(b,i==4?"+RAND":"+"+String(modifierTypeSpec(kind).shortName).toUpperCase(),455+i*69,594,66,23,[this,kind]{addModifier(kind);});
-        b.getProperties().set("tint",(int64)tone(kind).getARGB());
-    }
-    ranges[1].setToggleState(true,dontSendNotification);
-    button(less,"-",328,563,24,21,[this]{voices->setValueAsCompleteGesture(float(jmax(1,voiceCount-1)));});
-    button(more,"+",397,563,24,21,[this]{voices->setValueAsCompleteGesture(float(jmin(16,voiceCount+1)));});
-    voices=std::make_unique<ParameterAttachment>(param("particleCount"),[this](float v){
-        voiceCount=roundToInt(v);less.setEnabled(voiceCount>1);more.setEnabled(voiceCount<16);repaint();
-    });voices->sendInitialUpdate();
-    button(append,String::fromUTF8("Presets ▾"),804,594,82,23,[this]{
-        showChoices(append,{"Crosswind","Whirlpool","Buffeting","Jitter"},[this](int i){
-            if(workingStack.appendPreset(i)){selectedModifierIndex=workingStack.count-2;commitStack();updateModifierList();updateModifierControls();}
-        });
-    });
-    button(fieldAuto,"Field Auto",890,594,89,23,[this]{
-        auto panel=std::make_unique<FieldPanel>(audioProcessor);
-        panel->panelSkin.apply(theme);panel->setLookAndFeel(&panel->panelSkin);
-        CallOutBox::launchAsynchronously(std::move(panel),fieldAuto.getBounds(),this);
-    });
-    button(back,"<",455,627,20,32,[this]{firstSlot=jmax(0,firstSlot-1);repaint();});
-    button(forward,">",959,627,20,32,[this]{firstSlot=jmin(jmax(0,workingStack.count-4),firstSlot+1);repaint();});
-    for(int i=0;i<2;++i)button(modes[size_t(i)],i?"FOLLOW":"TRIG",1216+59*i,563,59,20,[this,i]{energy->setValueAsCompleteGesture(float(i));});
-    energy=std::make_unique<ParameterAttachment>(param("energyMode"),[this](float v){
-        modes[0].setToggleState(v<.5f,dontSendNotification);modes[1].setToggleState(v>=.5f,dontSendNotification);
-    });energy->sendInitialUpdate();
-    const char* ids[]{"azimuth","orbitRate","radius","centerX","centerY","centerZ","spread","orbitSpread","timeSpread","levelSpread",
-                      "doppler","distanceGain","air","energyThreshold","energyAttack","energyRelease"};
-    const char* units[]{"°"," Hz"," m"," m"," m"," m"," m","%"," ms"," dB","%"," dB","%"," dB"," ms"," ms"};
-    const int digits[]{1,3,2,2,2,2,2,0,1,1,0,2,0,1,1,0};
-    for(int i=0;i<16;++i)
-    {
-        auto& e=knobs[size_t(i)];e.bind(param(ids[i]));
-        e.caption=e.getName().replace("Energy ","");e.unit=String::fromUTF8(units[i]);e.decimals=digits[i];
-        if(i<10)e.setBounds(12+i%5*84,591+i/5*122,83,115);
-        else e.setBounds(1013+(i-10)%3*110,590+(i-10)/3*102,108,99);
-        addAndMakeVisible(e);
-    }
-    for(int i=0;i<8;++i)
-    {
-        auto& e=force[size_t(i)];addChildComponent(e);
-        if(i<7)e.onValueChange=[this,i]{
-            if(updatingModifierControls||selectedModifierIndex<0)return;
-            const float v=float(force[size_t(i)].getValue());
-            if(i==6)workingStack.modifiers[size_t(selectedModifierIndex)].energyAmount=v*.01f;
-            else if(!setModifierFieldValue(i,v))return;
-            commitStack();
-        };
-    }
-    force[6].setRange(0,100,.1);force[6].setDoubleClickReturnValue(true,0);
-    force[6].caption="ENV MIX";force[7].caption="SLOT";
-    for(int i:{6,7}){force[size_t(i)].unit="%";force[size_t(i)].decimals=1;}
-    setTheme(PropertiesFile(options()).getIntValue("theme",0),false);
-    setSize(1360,840);loadStackFromProcessor();timerCallback();startTimerHz(30);
+
+    constexpr int stageW = 1062;
+    constexpr int stageH = 500;
+    constexpr float stageCx = stageW * 0.5f;   // 531.0f
+    constexpr float stageCy = stageH * 0.5f;   // 250.0f
+    constexpr float stageRadiusPx = 205.0f;
+    const Rectangle<int> scalePillBounds (stageW - 98, 10, 88, 24);
+
+    float db (float v)   { return Decibels::gainToDecibels (v, -60.0f); }
+    float norm (float v) { return jlimit (0.0f, 1.0f, 1.0f + v / 60.0f); }
+
+    enum ModifierAction { toggleEffect = 1, duplicateEffect, restoreDefaults, resetFields };
 }
-Observatory::~Observatory(){stopTimer();setLookAndFeel(nullptr);}
+
+//==============================================================================
+// FabFilter-style floating VOICES HUD on the particle stage
+//==============================================================================
+Observatory::FloatingVoicesHud::FloatingVoicesHud (Observatory& o)
+    : owner (o)
+{
+    setRepaintsOnMouseActivity (true);
+    setMouseCursor (MouseCursor::UpDownResizeCursor);
+}
+
+void Observatory::FloatingVoicesHud::setCount (int c)
+{
+    if (count != c)
+    {
+        count = c;
+        repaint();
+    }
+}
+
+void Observatory::FloatingVoicesHud::paint (Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat().reduced (0.5f);
+    const auto accent = owner.settings.primaryParticleColour();
+
+    // Frosted dark glass pill
+    g.setColour (rgb (0x0c1118).withAlpha (0.86f));
+    g.fillRoundedRectangle (b, 15.0f);
+    g.setColour (isMouseOverOrDragging() ? accent.withAlpha (0.85f) : rgb (0x364454).withAlpha (0.85f));
+    g.drawRoundedRectangle (b, 15.0f, 1.2f);
+
+    // Label
+    text (g, "VOICES", 10, 0, 50, getHeight(), rgb (0x9bb0c4), 10.2f, true, Justification::centredLeft);
+
+    // Minus button
+    const bool canLess = count > 1;
+    const bool canMore = count < orbitalis::maxParticles;
+    g.setColour (rgb (0x18212d));
+    g.fillRoundedRectangle (62.0f, 5.0f, 20.0f, 22.0f, 6.0f);
+    g.fillRoundedRectangle (112.0f, 5.0f, 20.0f, 22.0f, 6.0f);
+
+    text (g, "-", 62, 4, 20, 22, canLess ? Colours::white : rgb (0x4c5a69), 14.0f, true);
+    text (g, "+", 112, 4, 20, 22, canMore ? Colours::white : rgb (0x4c5a69), 13.5f, true);
+
+    // Numeric readout
+    text (g, String (count), 82, 0, 30, getHeight(), accent.brighter (0.25f), 13.5f, true);
+}
+
+void Observatory::FloatingVoicesHud::mouseDown (const MouseEvent& e)
+{
+    if (e.x >= 58 && e.x <= 82)
+    {
+        owner.setVoiceCountFromUi (jmax (1, count - 1));
+        dragging = false;
+        return;
+    }
+    if (e.x >= 110)
+    {
+        owner.setVoiceCountFromUi (jmin (orbitalis::maxParticles, count + 1));
+        dragging = false;
+        return;
+    }
+    dragStartCount = count;
+    dragging = true;
+}
+
+void Observatory::FloatingVoicesHud::mouseDrag (const MouseEvent& e)
+{
+    if (! dragging)
+        return;
+    const int delta = -e.getDistanceFromDragStartY() / 10;
+    owner.setVoiceCountFromUi (jlimit (1, orbitalis::maxParticles, dragStartCount + delta));
+}
+
+void Observatory::FloatingVoicesHud::mouseUp (const MouseEvent&)
+{
+    dragging = false;
+}
+
+void Observatory::FloatingVoicesHud::mouseWheelMove (const MouseEvent&, const MouseWheelDetails& w)
+{
+    if (std::abs (w.deltaY) < 1.0e-4f)
+        return;
+    owner.setVoiceCountFromUi (jlimit (1, orbitalis::maxParticles, count + (w.deltaY > 0.0f ? 1 : -1)));
+}
+
+//==============================================================================
+// Observatory
+//==============================================================================
+Observatory::Param& Observatory::param (const String& id)
+{
+    for (auto* p : audioProcessor.getParameters())
+        if (auto* r = dynamic_cast<Param*> (p); r && r->paramID == id)
+            return *r;
+    jassertfalse;
+    std::terminate();
+}
+
+void Observatory::showScale (int n)
+{
+    const auto label = String (n) + "%";
+    if (zoomBtn.getButtonText() != label)
+        zoomBtn.setButtonText (label);
+}
+
+void Observatory::applySettings (const UserSettings& next, bool save)
+{
+    settings = next;
+    skin.apply (settings.theme);
+    audioProcessor.setDopplerQuality (settings.dopplerQuality);
+    if (save)
+        settings.save();
+    sendLookAndFeelChange();
+    repaint();
+    stageView.repaint();
+    envScopeView.repaint();
+    voicesHud.repaint();
+}
+
+void Observatory::setVoiceCountFromUi (int newCount)
+{
+    const int clamped = jlimit (1, orbitalis::maxParticles, newCount);
+    if (clamped == voiceCount)
+        return;
+    voicesAttachment->setValueAsCompleteGesture (float (clamped));
+}
+
+void Observatory::setEngineDeck (bool pool)
+{
+    poolDeckActive = pool;
+    engineBtns[0].setToggleState (! pool, dontSendNotification);
+    engineBtns[1].setToggleState (pool, dontSendNotification);
+
+    for (auto& b : inputBtns)
+        b.setEnabled (! pool);
+
+    const bool showLive = ! pool;
+    for (auto& e : knobs)      e.setVisible (showLive);
+    for (auto& b : addBtns)    b.setVisible (showLive);
+    for (auto& b : energyModeBtns) b.setVisible (showLive);
+    appendBtn.setVisible (showLive);
+    fieldAutoBtn.setVisible (showLive);
+    backBtn.setVisible (showLive);
+    forwardBtn.setVisible (showLive);
+    envScopeView.setVisible (showLive);
+    backToLiveBtn.setVisible (pool);
+
+    if (showLive)
+        updateModifierControls();
+    else
+        for (auto& e : force) e.setVisible (false);
+
+    repaint (0, 556, 1360, 284);
+}
+
+void Observatory::loadFactoryPreset (int index)
+{
+    const auto& names = audioProcessor.factoryNames();
+    if (names.isEmpty())
+        return;
+    const int clamped = (index % names.size() + names.size()) % names.size();
+    audioProcessor.loadFactory (clamped);
+    currentPresetFlatIndex = clamped;
+    currentPresetName = names[clamped];
+    currentUserPresetFile = File();
+    presetBtn.setButtonText (currentPresetName);
+    selectedModifierIndex = -1;
+    loadStackFromProcessor();
+    primaryTrail.clear();
+    for (auto& tr : swarmTrails) tr.clear();
+}
+
+void Observatory::loadUserPresetFile (const File& file)
+{
+    if (! PresetManager::loadUserPreset (audioProcessor, file))
+        return;
+    currentUserPresetFile = file;
+    currentPresetName = file.getFileNameWithoutExtension();
+    presetBtn.setButtonText (currentPresetName);
+
+    const auto all = PresetManager::scanAll();
+    currentPresetFlatIndex = -1;
+    for (size_t i = 0; i < all.size(); ++i)
+        if (! all[i].isFactory && all[i].file == file)
+            currentPresetFlatIndex = int (i);
+
+    selectedModifierIndex = -1;
+    loadStackFromProcessor();
+    primaryTrail.clear();
+    for (auto& tr : swarmTrails) tr.clear();
+}
+
+void Observatory::stepPreset (int delta)
+{
+    const auto all = PresetManager::scanAll();
+    if (all.empty())
+        return;
+    const int count = int (all.size());
+    const int nextIndex = currentPresetFlatIndex < 0
+                              ? (delta > 0 ? 0 : count - 1)
+                              : (currentPresetFlatIndex + delta + count) % count;
+    const auto& entry = all[size_t (nextIndex)];
+    if (entry.isFactory)
+        loadFactoryPreset (entry.factoryIndex);
+    else
+        loadUserPresetFile (entry.file);
+}
+
+void Observatory::promptSavePreset()
+{
+    auto* dialog = new AlertWindow ("Save User Preset",
+                                    "Save into ~/Library/Audio/Presets/G14 Sound/Orbitalis",
+                                    MessageBoxIconType::NoIcon, this);
+    dialog->setLookAndFeel (&skin);
+    dialog->addTextEditor ("name", currentUserPresetFile.existsAsFile()
+                                       ? currentUserPresetFile.getFileNameWithoutExtension()
+                                       : currentPresetName,
+                           "Preset Name:");
+    dialog->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
+    dialog->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+
+    dialog->enterModalState (true,
+        ModalCallbackFunction::create ([safe = Component::SafePointer<Observatory> (this), dialog] (int result)
+        {
+            const auto name = dialog->getTextEditorContents ("name").trim();
+            dialog->setLookAndFeel (nullptr);
+            if (! safe || result != 1 || name.isEmpty())
+                return;
+            const auto saved = PresetManager::saveUserPreset (safe->audioProcessor, name);
+            if (saved.existsAsFile())
+            {
+                safe->currentUserPresetFile = saved;
+                safe->currentPresetName = saved.getFileNameWithoutExtension();
+                safe->presetBtn.setButtonText (safe->currentPresetName);
+                const auto all = PresetManager::scanAll();
+                for (size_t i = 0; i < all.size(); ++i)
+                    if (! all[i].isFactory && all[i].file == saved)
+                        safe->currentPresetFlatIndex = int (i);
+            }
+        }), true);
+}
+
+void Observatory::showPresetMenu()
+{
+    PopupMenu menu;
+    menu.setLookAndFeel (&skin);
+
+    menu.addSectionHeader ("FACTORY PRESETS");
+    const auto& factory = audioProcessor.factoryNames();
+    for (int i = 0; i < factory.size(); ++i)
+    {
+        const bool active = (! currentUserPresetFile.existsAsFile() && currentPresetName == factory[i]);
+        menu.addItem (100 + i, factory[i], true, active);
+    }
+
+    const auto userFiles = PresetManager::scanUserPresets();
+    menu.addSeparator();
+    menu.addSectionHeader ("USER PRESETS");
+    if (userFiles.empty())
+    {
+        menu.addItem (999, "(No user presets saved yet)", false, false);
+    }
+    else
+    {
+        for (size_t i = 0; i < userFiles.size(); ++i)
+        {
+            const bool active = (currentUserPresetFile == userFiles[i]);
+            menu.addItem (1000 + int (i), userFiles[i].getFileNameWithoutExtension(), true, active);
+        }
+    }
+
+    menu.addSeparator();
+    menu.addItem (1, "Save Preset...");
+    menu.addItem (2, "Delete Current User Preset", currentUserPresetFile.existsAsFile());
+    menu.addItem (3, "Open Presets Folder");
+
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&presetBtn),
+        [safe = Component::SafePointer<Observatory> (this), userFiles] (int result)
+        {
+            if (! safe || result <= 0)
+                return;
+            if (result == 1)
+                safe->promptSavePreset();
+            else if (result == 2)
+            {
+                if (PresetManager::deleteUserPreset (safe->currentUserPresetFile))
+                {
+                    safe->currentUserPresetFile = File();
+                    safe->currentPresetName = "Unsaved";
+                    safe->presetBtn.setButtonText (safe->currentPresetName);
+                }
+            }
+            else if (result == 3)
+                PresetManager::revealPresetsFolder();
+            else if (result >= 100 && result < 1000)
+                safe->loadFactoryPreset (result - 100);
+            else if (result >= 1000 && size_t (result - 1000) < userFiles.size())
+                safe->loadUserPresetFile (userFiles[size_t (result - 1000)]);
+        });
+}
+
+void Observatory::openSettingsOverlay()
+{
+    auto panel = std::make_unique<SettingsOverlay> (settings,
+        [safe = Component::SafePointer<Observatory> (this)] (const UserSettings& updated)
+        {
+            if (safe)
+                safe->applySettings (updated, true);
+        });
+    CallOutBox::launchAsynchronously (std::move (panel), settingsBtn.getBounds(), this);
+}
+
+Observatory::Observatory (OrbitalisAudioProcessor& p)
+    : audioProcessor (p),
+      stageView (*this),
+      envScopeView (*this),
+      voicesHud (*this)
+{
+    setOpaque (true);
+    setLookAndFeel (&skin);
+
+    auto makeBtn = [this] (TextButton& b, String name, int x, int y, int w, int h, std::function<void()> click)
+    {
+        addAndMakeVisible (b);
+        b.setBounds (x, y, w, h);
+        b.setButtonText (name);
+        b.onClick = std::move (click);
+    };
+
+    // --- Top Bar (y = 0..44) ---
+    makeBtn (zoomBtn, "100%", 236, 12, 48, 20, [this]
+    {
+        showChoices (zoomBtn, { "75%", "85%", "100%", "115%", "125%" }, [this] (int i)
+        {
+            constexpr int sizes[] { 75, 85, 100, 115, 125 };
+            if (resizePercent)
+                resizePercent (sizes[i]);
+        });
+    });
+
+    makeBtn (prevBtn, String::fromUTF8 ("\xe2\x97\x80"), 306, 8, 26, 28, [this] { stepPreset (-1); });
+    makeBtn (presetBtn, currentPresetName, 334, 8, 214, 28, [this] { showPresetMenu(); });
+    presetBtn.getProperties().set ("display", true);
+    makeBtn (nextBtn, String::fromUTF8 ("\xe2\x96\xb6"), 550, 8, 26, 28, [this] { stepPreset (1); });
+    makeBtn (savePresetBtn, "SAVE", 580, 10, 48, 24, [this] { promptSavePreset(); });
+
+    // Pure 2D / 3D toggle (WAVE removed)
+    const char* viewNames[] { "2D", "3D" };
+    for (int i = 0; i < 2; ++i)
+    {
+        makeBtn (viewBtns[size_t (i)], viewNames[i], 652 + i * 44, 10, 42, 24, [this, i]
+        {
+            dome = (i == 1);
+            viewBtns[0].setToggleState (! dome, dontSendNotification);
+            viewBtns[1].setToggleState (dome, dontSendNotification);
+            stageView.repaint();
+        });
+    }
+    viewBtns[0].setToggleState (true, dontSendNotification);
+
+    // Input Engine mode switcher: LIVE | POOL (swaps bottom console deck)
+    const char* engineNames[] { "LIVE", "POOL" };
+    for (int i = 0; i < 2; ++i)
+        makeBtn (engineBtns[size_t (i)], engineNames[i], 764 + i * 52, 10, 50, 24, [this, i] { setEngineDeck (i == 1); });
+    engineBtns[0].setToggleState (true, dontSendNotification);
+
+    // Live Bus routing
+    const char* inputNames[] { "CH1", "SUM", "SPLIT" };
+    const int inputWidths[] { 46, 46, 54 };
+    int ix = 882;
+    for (int i = 0; i < 3; ++i)
+    {
+        makeBtn (inputBtns[size_t (i)], inputNames[i], ix, 10, inputWidths[i], 24, [this, i]
+        {
+            inputAttachment->setValueAsCompleteGesture (float (i));
+        });
+        ix += inputWidths[i] + 3;
+    }
+    inputAttachment = std::make_unique<ParameterAttachment> (param ("inputMode"), [this] (float v)
+    {
+        for (int i = 0; i < 3; ++i)
+            inputBtns[size_t (i)].setToggleState (i == roundToInt (v), dontSendNotification);
+    });
+    inputAttachment->sendInitialUpdate();
+
+    makeBtn (zeroBtn, "ZERO", 1104, 8, 70, 28, [this]
+    {
+        audioProcessor.requestResetFieldState();
+        primaryTrail.clear();
+        for (auto& tr : swarmTrails) tr.clear();
+        stageView.repaint();
+    });
+    makeBtn (freezeBtn, "FREEZE", 1182, 8, 80, 28, {});
+    for (auto* b : { &zeroBtn, &freezeBtn })
+        b->getProperties().set ("action", true);
+    freezeBtn.setClickingTogglesState (true);
+    freezeBinding = std::make_unique<ButtonParameterAttachment> (param ("freeze"), freezeBtn);
+
+    makeBtn (settingsBtn, "", 1288, 8, 34, 28, [this] { openSettingsOverlay(); });
+    settingsBtn.getProperties().set ("gear", true);
+    settingsBtn.setTooltip ("Settings (Theme, Colours, Grid, Doppler, MIDI)");
+
+    // --- Middle Opaque Stage & Meters Viewport ---
+    addAndMakeVisible (stageView);
+    stageView.setBounds (6, 50, 1348, 500);
+
+    // FabFilter-style floating Voices HUD inside stageView
+    stageView.addAndMakeVisible (voicesHud);
+    voicesHud.setBounds (16, 424, 140, 32);
+
+    voicesAttachment = std::make_unique<ParameterAttachment> (param ("particleCount"), [this] (float v)
+    {
+        voiceCount = roundToInt (v);
+        voicesHud.setCount (voiceCount);
+    });
+    voicesAttachment->sendInitialUpdate();
+
+    // --- Bottom Console Deck: LIVE Mode ---
+    // 02 UFI Action Bar
+    for (int i = 0; i < 5; ++i)
+    {
+        auto& b = addBtns[size_t (i)];
+        const auto kind = kinds[i];
+        makeBtn (b, i == 4 ? "+RAND" : "+" + String (modifierTypeSpec (kind).shortName).toUpperCase(),
+                 462 + i * 68, 592, 64, 23, [this, kind] { addModifier (kind); });
+        b.getProperties().set ("tint", static_cast<int64> (tone (kind).getARGB()));
+    }
+
+    makeBtn (appendBtn, String::fromUTF8 ("Presets \xe2\x96\xbe"), 808, 592, 82, 23, [this]
+    {
+        showChoices (appendBtn, { "Crosswind", "Whirlpool", "Buffeting", "Jitter" }, [this] (int i)
+        {
+            if (workingStack.appendPreset (i))
+            {
+                selectedModifierIndex = workingStack.count - 2;
+                commitStack();
+                updateModifierList();
+                updateModifierControls();
+            }
+        });
+    });
+
+    makeBtn (fieldAutoBtn, "Field Auto", 896, 592, 88, 23, [this]
+    {
+        auto panel = std::make_unique<FieldPanel> (audioProcessor);
+        panel->panelSkin.apply (settings.theme);
+        panel->setLookAndFeel (&panel->panelSkin);
+        CallOutBox::launchAsynchronously (std::move (panel), fieldAutoBtn.getBounds(), this);
+    });
+
+    makeBtn (backBtn, "<", 462, 621, 20, 32, [this]
+    {
+        firstSlot = jmax (0, firstSlot - 1);
+        repaint (452, 618, 542, 38);
+    });
+    makeBtn (forwardBtn, ">", 964, 621, 20, 32, [this]
+    {
+        firstSlot = jmin (jmax (0, workingStack.count - 4), firstSlot + 1);
+        repaint (452, 618, 542, 38);
+    });
+
+    // 03 Acoustics & Env mode toggles
+    for (int i = 0; i < 2; ++i)
+    {
+        makeBtn (energyModeBtns[size_t (i)], i ? "FOLLOW" : "TRIG", 1226 + i * 60, 563, 58, 20, [this, i]
+        {
+            energyAttachment->setValueAsCompleteGesture (float (i));
+        });
+    }
+    energyAttachment = std::make_unique<ParameterAttachment> (param ("energyMode"), [this] (float v)
+    {
+        energyModeBtns[0].setToggleState (v < 0.5f, dontSendNotification);
+        energyModeBtns[1].setToggleState (v >= 0.5f, dontSendNotification);
+    });
+    energyAttachment->sendInitialUpdate();
+
+    // 01 Orbit & Swarm (symmetric 5 x 2) + 03 Acoustics & Env (symmetric 3 x 2)
+    const char* ids[] {
+        // Row 1 of 01: Azimuth, Orbit Rate, Center X, Center Y, Center Z
+        "azimuth", "orbitRate", "centerX", "centerY", "centerZ",
+        // Row 2 of 01: Radius, Spread, Orbit Spread, Time Spread, Level Spread
+        "radius", "spread", "orbitSpread", "timeSpread", "levelSpread",
+        // Row 1 & Row 2 of 03: Acoustics & Energy Env
+        "doppler", "distanceGain", "air", "energyThreshold", "energyAttack", "energyRelease"
+    };
+    const char* units[] {
+        "\xc2\xb0", " Hz", " m", " m", " m",
+        " m", " m", "%", " ms", " dB",
+        "%", " dB", "%", " dB", " ms", " ms"
+    };
+    const int digits[] {
+        1, 3, 2, 2, 2,
+        2, 2, 0, 1, 1,
+        0, 2, 0, 1, 1, 0
+    };
+
+    for (int i = 0; i < 16; ++i)
+    {
+        auto& e = knobs[size_t (i)];
+        e.bind (param (ids[i]));
+        e.caption = e.getName().replace ("Energy ", "");
+        if (i == kOrbitSpread) e.caption = "Orbit Sprd";
+        if (i == kTimeSpread)  e.caption = "Time Sprd";
+        if (i == kLevelSpread) e.caption = "Level Sprd";
+        if (i == kDistanceGain) e.caption = "Dist Gain";
+        e.unit = String::fromUTF8 (units[i]);
+        e.decimals = digits[i];
+
+        if (i < 10)
+        {
+            const int col = i % 5;
+            const int row = i / 5;
+            e.setBounds (16 + col * 84, 595 + row * 122, 82, 113);
+        }
+        else
+        {
+            const int idx = i - 10;
+            const int col = idx % 3;
+            const int row = idx / 3;
+            e.setBounds (1012 + col * 112, 591 + row * 100, 106, 96);
+        }
+        addAndMakeVisible (e);
+    }
+
+    // 02 UFI Force Encoders (6 force params + ENV MIX + SLOT)
+    for (int i = 0; i < 8; ++i)
+    {
+        auto& e = force[size_t (i)];
+        addChildComponent (e);
+        if (i < 7)
+        {
+            e.onValueChange = [this, i]
+            {
+                if (updatingModifierControls || selectedModifierIndex < 0)
+                    return;
+                const float v = float (force[size_t (i)].getValue());
+                if (i == 6)
+                    workingStack.modifiers[size_t (selectedModifierIndex)].energyAmount = v * 0.01f;
+                else if (! setModifierFieldValue (i, v))
+                    return;
+                commitStack();
+            };
+        }
+    }
+    force[6].setRange (0.0, 100.0, 0.1);
+    force[6].setDoubleClickReturnValue (true, 0.0);
+    force[6].caption = "ENV MIX";
+    force[7].caption = "SLOT";
+    for (int i : { 6, 7 })
+    {
+        force[size_t (i)].unit = "%";
+        force[size_t (i)].decimals = 1;
+    }
+
+    // Opaque Env Scope in 03
+    addAndMakeVisible (envScopeView);
+    envScopeView.setBounds (1014, 795, 326, 34);
+
+    // Bottom Console Deck: POOL Mode button (hidden by default)
+    addChildComponent (backToLiveBtn);
+    backToLiveBtn.setButtonText ("Return to LIVE Console");
+    backToLiveBtn.setBounds (586, 782, 188, 28);
+    backToLiveBtn.getProperties().set ("action", true);
+    backToLiveBtn.onClick = [this] { setEngineDeck (false); };
+
+    // Apply persisted settings & kick off 30 Hz UI update
+    applySettings (UserSettings::load(), false);
+    setSize (1360, 840);
+    loadStackFromProcessor();
+    timerCallback();
+    startTimerHz (30);
+}
+
+Observatory::~Observatory()
+{
+    stopTimer();
+    setLookAndFeel (nullptr);
+}
+
 int Observatory::findModifierIndexById (int id) const
 {
     for (int i = 0; i < workingStack.count; ++i)
-        if (workingStack.modifiers[(size_t) i].id == id)
+        if (workingStack.modifiers[size_t (i)].id == id)
             return i;
-
     return -1;
 }
 
 void Observatory::loadStackFromProcessor()
 {
     int selectedId = -1;
-
     if (selectedModifierIndex >= 0 && selectedModifierIndex < workingStack.count)
-        selectedId = workingStack.modifiers[(size_t) selectedModifierIndex].id;
+        selectedId = workingStack.modifiers[size_t (selectedModifierIndex)].id;
 
     workingStack = audioProcessor.getModifierStack();
     lastSeenRevision = audioProcessor.getModifierStackRevision();
@@ -286,7 +764,6 @@ void Observatory::commitStack()
 void Observatory::addModifier (orbitalis::ModifierType type)
 {
     const int index = workingStack.addModifier (type);
-
     if (index < 0)
         return;
 
@@ -304,7 +781,7 @@ void Observatory::removeModifier (int index)
     workingStack.removeModifier (index);
 
     if (selectedModifierIndex >= workingStack.count || selectedModifierIndex > index)
-        selectedModifierIndex = juce::jmax (-1, selectedModifierIndex - 1);
+        selectedModifierIndex = jmax (-1, selectedModifierIndex - 1);
 
     if (selectedModifierIndex < 0 && workingStack.count > 0)
         selectedModifierIndex = 0;
@@ -319,32 +796,32 @@ float Observatory::getModifierFieldValue (int fieldIndex, bool defaults) const
     if (selectedModifierIndex < 0 || selectedModifierIndex >= workingStack.count)
         return 0.0f;
 
-    auto m = workingStack.modifiers[(size_t) selectedModifierIndex];
-    if (defaults) m.resetParameters();
+    auto m = workingStack.modifiers[size_t (selectedModifierIndex)];
+    if (defaults)
+        m.resetParameters();
 
     switch (m.type)
     {
         case orbitalis::ModifierType::wind:
         {
-            const float values[] = { m.velocityX, m.velocityY, m.velocityZ, m.accelerationX, m.accelerationY, m.accelerationZ };
-            return juce::isPositiveAndBelow (fieldIndex, 6) ? values[fieldIndex] : 0.0f;
+            const float values[] { m.velocityX, m.velocityY, m.velocityZ, m.accelerationX, m.accelerationY, m.accelerationZ };
+            return isPositiveAndBelow (fieldIndex, 6) ? values[fieldIndex] : 0.0f;
         }
         case orbitalis::ModifierType::vortex:
         {
-            const float values[] = { m.vortexCenterX, m.vortexCenterZ, m.vortexRadius, m.vortexSpin, m.vortexGrip, m.vortexPull };
-            return juce::isPositiveAndBelow (fieldIndex, 6) ? values[fieldIndex] : 0.0f;
+            const float values[] { m.vortexCenterX, m.vortexCenterZ, m.vortexRadius, m.vortexSpin, m.vortexGrip, m.vortexPull };
+            return isPositiveAndBelow (fieldIndex, 6) ? values[fieldIndex] : 0.0f;
         }
         case orbitalis::ModifierType::tether:
         {
-            const float values[] = { m.tetherAnchorX, m.tetherAnchorY, m.tetherAnchorZ, m.tetherStiffness, m.tetherDamping };
-            return juce::isPositiveAndBelow (fieldIndex, 5) ? values[fieldIndex] : 0.0f;
+            const float values[] { m.tetherAnchorX, m.tetherAnchorY, m.tetherAnchorZ, m.tetherStiffness, m.tetherDamping };
+            return isPositiveAndBelow (fieldIndex, 5) ? values[fieldIndex] : 0.0f;
         }
         case orbitalis::ModifierType::turbulence:
             return fieldIndex == 0 ? m.turbulenceAmount : (fieldIndex == 1 ? m.turbulenceRate : 0.0f);
         case orbitalis::ModifierType::random:
             return fieldIndex == 0 ? m.randomAmount : (fieldIndex == 1 ? m.randomRate : 0.0f);
     }
-
     return 0.0f;
 }
 
@@ -353,27 +830,27 @@ bool Observatory::setModifierFieldValue (int fieldIndex, float value)
     if (selectedModifierIndex < 0 || selectedModifierIndex >= workingStack.count)
         return false;
 
-    auto& m = workingStack.modifiers[(size_t) selectedModifierIndex];
+    auto& m = workingStack.modifiers[size_t (selectedModifierIndex)];
     float* target = nullptr;
 
     switch (m.type)
     {
         case orbitalis::ModifierType::wind:
         {
-            float* fields[] = { &m.velocityX, &m.velocityY, &m.velocityZ, &m.accelerationX, &m.accelerationY, &m.accelerationZ };
-            target = juce::isPositiveAndBelow (fieldIndex, 6) ? fields[fieldIndex] : nullptr;
+            float* fields[] { &m.velocityX, &m.velocityY, &m.velocityZ, &m.accelerationX, &m.accelerationY, &m.accelerationZ };
+            target = isPositiveAndBelow (fieldIndex, 6) ? fields[fieldIndex] : nullptr;
             break;
         }
         case orbitalis::ModifierType::vortex:
         {
-            float* fields[] = { &m.vortexCenterX, &m.vortexCenterZ, &m.vortexRadius, &m.vortexSpin, &m.vortexGrip, &m.vortexPull };
-            target = juce::isPositiveAndBelow (fieldIndex, 6) ? fields[fieldIndex] : nullptr;
+            float* fields[] { &m.vortexCenterX, &m.vortexCenterZ, &m.vortexRadius, &m.vortexSpin, &m.vortexGrip, &m.vortexPull };
+            target = isPositiveAndBelow (fieldIndex, 6) ? fields[fieldIndex] : nullptr;
             break;
         }
         case orbitalis::ModifierType::tether:
         {
-            float* fields[] = { &m.tetherAnchorX, &m.tetherAnchorY, &m.tetherAnchorZ, &m.tetherStiffness, &m.tetherDamping };
-            target = juce::isPositiveAndBelow (fieldIndex, 5) ? fields[fieldIndex] : nullptr;
+            float* fields[] { &m.tetherAnchorX, &m.tetherAnchorY, &m.tetherAnchorZ, &m.tetherStiffness, &m.tetherDamping };
+            target = isPositiveAndBelow (fieldIndex, 5) ? fields[fieldIndex] : nullptr;
             break;
         }
         case orbitalis::ModifierType::turbulence:
@@ -390,10 +867,6 @@ bool Observatory::setModifierFieldValue (int fieldIndex, float value)
     *target = value;
     return true;
 }
-namespace
-{
-    enum ModifierAction { toggleEffect = 1, duplicateEffect, restoreDefaults, resetFields };
-}
 
 void Observatory::applyModifierAction (int id, int action)
 {
@@ -402,17 +875,18 @@ void Observatory::applyModifierAction (int id, int action)
     const int index = findModifierIndexById (id);
     if (index < 0)
         return;
-    auto& modifier = workingStack.modifiers[(size_t) index];
+
+    auto& modifier = workingStack.modifiers[size_t (index)];
     int selection = index;
     switch (action)
     {
-        case toggleEffect: modifier.enabled = ! modifier.enabled; break;
+        case toggleEffect:    modifier.enabled = ! modifier.enabled; break;
         case duplicateEffect:
             selection = workingStack.duplicateModifier (index);
             if (selection < 0) return;
             break;
         case restoreDefaults: modifier.resetParameters(); break;
-        case resetFields: audioProcessor.requestResetFieldState(); return;
+        case resetFields:     audioProcessor.requestResetFieldState(); return;
         default: return;
     }
     selectedModifierIndex = selection;
@@ -421,479 +895,1158 @@ void Observatory::applyModifierAction (int id, int action)
     updateModifierControls();
 }
 
-void Observatory::showChoices (juce::TextButton& button, const juce::StringArray& items,
-                               std::function<void(int)> callback)
+void Observatory::showChoices (TextButton& button, const StringArray& items, std::function<void (int)> callback)
 {
-    juce::PopupMenu menu;
+    PopupMenu menu;
     menu.setLookAndFeel (&skin);
-    for (int i=0; i<items.size(); ++i) menu.addItem (i+1, items[i]);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&button),
-        [safe = juce::Component::SafePointer<Observatory> (this), callback] (int result)
+    for (int i = 0; i < items.size(); ++i)
+        menu.addItem (i + 1, items[i]);
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&button),
+        [safe = Component::SafePointer<Observatory> (this), callback] (int result)
         {
-            if (safe && result > 0) callback (result-1);
+            if (safe && result > 0)
+                callback (result - 1);
         });
-}
-
-OrbitalisAudioProcessorEditor::OrbitalisAudioProcessorEditor (OrbitalisAudioProcessor& p)
-    : juce::AudioProcessorEditor (&p), panel (p)
-{
-    addAndMakeVisible (panel);
-    setResizable (true, true);
-    setResizeLimits (1020,630,1700,1050);
-    getConstrainer()->setFixedAspectRatio (1360.0 / 840);
-    panel.resizePercent = [this] (int n) { setSize (1360*n/100,840*n/100); };
-    int initial = 100;
-    if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
-        if (display->userArea.getHeight() < 915 || display->userArea.getWidth() < 1400)
-            initial = display->userArea.getHeight() < 790 ? 75 : 85;
-    panel.resizePercent (initial);
-}
-
-void OrbitalisAudioProcessorEditor::resized()
-{
-    const float scale = std::min (getWidth()/1360.f, getHeight()/840.f);
-    if (scale <= 0) return;
-    panel.setTransform (juce::AffineTransform::scale (scale));
-    panel.showScale (juce::roundToInt (scale*100));
 }
 
 void Observatory::updateModifierList()
 {
-    firstSlot=jlimit(0,jmax(0,workingStack.count-4),jlimit(selectedModifierIndex-3,selectedModifierIndex,firstSlot));
-    for(auto& b:add)b.setEnabled(workingStack.canAdd());
-    append.setEnabled(workingStack.count<=14);repaint();
+    firstSlot = jlimit (0, jmax (0, workingStack.count - 4),
+                        jlimit (selectedModifierIndex - 3, selectedModifierIndex, firstSlot));
+    for (auto& b : addBtns)
+        b.setEnabled (workingStack.canAdd());
+    appendBtn.setEnabled (workingStack.count <= 14);
+    repaint (452, 558, 542, 278);
 }
+
 void Observatory::updateModifierControls()
 {
-    const ScopedValueSetter<bool> guard(updatingModifierControls,true);
+    const ScopedValueSetter<bool> guard (updatingModifierControls, true);
     force[7].binding.reset();
-    for(auto& e:force)e.setVisible(false);
-    if(!isPositiveAndBelow(selectedModifierIndex,workingStack.count))return;
-    const auto& m=workingStack.modifiers[size_t(selectedModifierIndex)];
-    const auto& spec=modifierTypeSpec(m.type);
-    const int n=spec.parameterCount;
-    force[6].setValue(m.energyAmount*100,dontSendNotification);
-    force[7].bind(audioProcessor.fieldParameter(5+selectedModifierIndex));
-    for(int i=0;i<n+2;++i)
-    {
-        auto& e=force[size_t(i<n?i:i+6-n)];
-        if(i<n)
-        {
-            const auto& s=spec.parameters[i];auto label=String::fromUTF8(s.label);
-            e.caption=label.upToFirstOccurrenceOf(" (",false,false);
-            e.unit=" "+label.fromFirstOccurrenceOf("(",false,false).dropLastCharacters(1);
-            e.setName(label);e.setRange(s.minimum,s.maximum,s.interval);
-            e.setDoubleClickReturnValue(true,getModifierFieldValue(i,true));
-            e.setValue(getModifierFieldValue(i),dontSendNotification);
-        }
-        const int w=528/(n+2);
-        e.setBounds(453+w*i,696,w,121);e.setVisible(true);
-    }
-}
+    for (auto& e : force)
+        e.setVisible (false);
 
-void Observatory::timerCallback()
-{
-    if(lastSeenRevision!=audioProcessor.getModifierStackRevision()){if(drag>=0)drag=-1;loadStackFromProcessor();}
-    visual=audioProcessor.getVisualState();
-    history.push_back(visual.position);
-    if(history.size()>100)history.pop_front();
-    const double now=Time::getMillisecondCounterHiRes()*.001;
-    // Keep emission centres fixed in world space. Time is slowed 32x for display.
-    while(!waves.empty()&&(now-waves.front().time)*343/32>range*3)waves.pop_front();
-    if(!dome&&views[2].getToggleState()&&(waves.empty()||now-waves.back().time>range*32/343/4))
-        waves.push_back({{visual.position[0],visual.position[2]},now});
-    for(size_t i=0;i<16;++i)
+    if (poolDeckActive || ! isPositiveAndBelow (selectedModifierIndex, workingStack.count))
     {
-        const float v=norm(db(visual.speakerLevels[i]));
-        if(v>=peaks[i]){peaks[i]=v;hold[i]=30;}
-        else if(hold[i]>0)--hold[i];
-        else peaks[i]=jmax(0.f,peaks[i]-.015f);
-    }
-    std::rotate(samples.begin(),samples.begin()+1,samples.end());
-    std::rotate(envelopes.begin(),envelopes.begin()+1,envelopes.end());
-    samples.back()=norm(visual.inputLevelDb);envelopes.back()=visual.energyEnvelope;
-    for(auto& e:force)if(e.isVisible())
-    {
-        e.modulation=workingStack.modifiers[size_t(selectedModifierIndex)].enabled?visual.energyEnvelope*float(force[6].getValue()*.01):0.f;e.repaint();
-    }
-    knobs[13].modulation=visual.energyEnvelope;knobs[13].repaint();
-    repaint(5,49,1350,502);repaint(453,622,530,43);repaint(1010,791,335,41);
-}
-void Observatory::paint(Graphics& g)
-{
-    auto& t=skin.t;
-    metal(g,{0,0,1360,44},t);
-    for(int x:{18,1341})
-    {
-        g.setColour(t.edge);g.fillEllipse(float(x-9),14,18,18);
-        g.setColour(t.base);g.fillEllipse(float(x-9),13,18,18);
-        g.setColour(t.cap.brighter(.3f));g.fillEllipse(float(x-7),15,14,14);
-        Path hex;hex.addPolygon({float(x),22},6,4);g.setColour(rgb(0x090b0d));g.fillPath(hex);
-    }
-    for(int x:{161,306,582,776,925,1103})
-    {
-        g.setColour(t.base);g.drawVerticalLine(x,11,33);
-        g.setColour(t.edge);g.drawVerticalLine(x+1,11,33);
-    }
-    text(g,"ORBITALIS",32,2,121,40,t.ink,22);
-    well(g,{172,12,73,20},t);
-    text(g,orbitalis::getOutputFormatInfo(visual.outputFormat).name,173,12,71,20,t.mod,12,true);
-    metal(g,{0,44,1360,512},t);
-    g.setColour(t.base);g.drawRect(4,48,1352,504,2);
-    g.setColour(rgb(0x080a0e));g.fillRect(6,50,1348,500);
-    g.setColour(rgb(0x363e48));g.drawVerticalLine(1093,50,550);
-    drawStage(g);drawMeters(g);drawConsole(g);
-}
-void Observatory::drawConsole(Graphics& g)
-{
-    auto& t=skin.t;
-    metal(g,{0,556,1360,284},t);
-    for(auto box:{Rectangle<int>(6,557,436,281),Rectangle<int>(442,557,552,281),Rectangle<int>(1000,557,340,281)})
-    {
-        metal(g,box,t);
-        g.setColour(t.base.withAlpha(.7f));g.drawHorizontalLine(588,float(box.getX()),float(box.getRight()));
-        g.setColour(t.edge);g.drawHorizontalLine(589,float(box.getX()),float(box.getRight()));
-    }
-    g.setColour(t.accent);g.drawRect(442,557,552,281,2);
-    text(g,String::fromUTF8("01   ·   ORBIT & SWARM"),20,557,230,31,t.ink,14,false,Justification::centredLeft);
-    text(g,"VOICES",263,558,62,30,t.ink,11);
-    well(g,{352,563,45,21},t);text(g,String(voiceCount)+"V",352,563,45,21,t.digits,13,true);
-    text(g,String::fromUTF8("02   ·   UNIFIED FORCE INSPECTOR"),456,557,300,31,t.ink,14,false,Justification::centredLeft);
-    text(g,String(workingStack.count).paddedLeft('0',2)+" / 16",892,557,86,31,t.ink,12,true,Justification::centredRight);
-    text(g,String::fromUTF8("03   ·   ACOUSTICS & ENV"),1013,557,206,31,t.ink,14,false,Justification::centredLeft);
-    well(g,{477,626,480,34},t);
-    for(int i=0;i<4;++i)
-    {
-        int x=477+i*120,index=firstSlot+i;
-        if(index>=workingStack.count){text(g,"--",x,627,120,32,t.digits.withAlpha(.22f),12,true);continue;}
-        const auto& m=workingStack.modifiers[size_t(index)];
-        auto colour=m.enabled?tone(m.type):rgb(0x737981);
-        if(index==selectedModifierIndex)
-        {
-            g.setColour(colour.withAlpha(.14f));g.fillRect(x,627,119,32);
-            g.setColour(colour);g.drawRect(x,627,119,32);
-        }
-        g.setColour(colour);g.fillEllipse(float(x+6),639,8,8);
-        auto strength=audioProcessor.fieldParameter(index+5).get();
-        auto label=String(index+1)+"."+String(modifierTypeSpec(m.type).shortName).toUpperCase();
-        if(std::abs(strength-100)>.004f)label+=String::fromUTF8(" ×")+String(strength*.01f,2);
-        text(g,label,x+17,627,82,32,colour,11.5f);
-        text(g,String::fromUTF8("×"),x+99,627,20,32,t.digits,16);
-    }
-    if(selectedModifierIndex>=0)
-    {
-        const auto& m=workingStack.modifiers[size_t(selectedModifierIndex)];
-        text(g,"SLOT "+String(selectedModifierIndex+1)+"   /   "+String(modifierTypeSpec(m.type).name).toUpperCase()+(m.enabled?"    ON":"    BYPASS"),456,662,240,31,t.ink,12,true,Justification::centredLeft);
-        text(g,"ENVELOPE    /    STRENGTH",751,662,225,31,t.ink,11,true,Justification::centredRight);
-    }
-    else
-    {
-        text(g,"NO ACTIVE SLOTS",460,709,516,24,t.ink,15,true);
-        text(g,"Add a force or choose a modifier preset",460,735,516,24,t.ink.withAlpha(.72f),13);
-    }
-    well(g,{1017,795,320,34},t);
-    for(int j=0;j<2;++j)
-    {
-        Path path;
-        for(size_t i=0;i<samples.size();++i)
-        {
-            float v=j?envelopes[i]:samples[i];
-            Point pt(1022.f+float(i),826-28*v);
-            if(i==0)path.startNewSubPath(pt);else path.lineTo(pt);
-        }
-        g.setColour(j?t.accent:t.mod);g.strokePath(path,PathStrokeType(1.3f));
-    }
-    float y=826-28*norm(float(knobs[13].getValue()));
-    g.setColour(t.digits.withAlpha(.7f));const float dash[]{3,4};
-    g.drawDashedLine({1022,y,1332,y},dash,2);
-}
-void Observatory::drawMeters(Graphics& g)
-{
-    auto& t=skin.t;
-    using namespace orbitalis::acoustics;
-    const auto& fmt=orbitalis::getOutputFormatInfo(visual.outputFormat);
-    const auto dim=rgb(0x9aaaba);
-    text(g,"DISTANCE   /   dB",1103,56,118,20,t.accent,11,true);
-    text(g,"AIR   /   kHz",1222,56,120,20,t.mod,11,true);
-    const auto ceiling=maximumCutoffForRate(audioProcessor.getSampleRate());
-    for(int i=0;i<5;++i)
-    {
-        g.setColour(rgb(0x202933));g.drawVerticalLine(1116+54*i,80,163);g.drawHorizontalLine(82+20*i,1116,1332);
-        text(g,String(i*10)+(i==4?"m":""),1100+i*54,164,32,16,dim,10.5f,true);
-    }
-    for(int j=0;j<2;++j)
-    {
-        Path curve;
-        for(int i=0;i<=216;++i)
-        {
-            const float d=40.f*i/216;
-            const float v=j?airCutoffTarget(d,float(knobs[12].getValue()*.01),ceiling)/ceiling:norm(distanceGainDb(d,float(knobs[11].getValue())));
-            Point pt(1116.f+i,162-80*v);
-            if(i)curve.lineTo(pt);else curve.startNewSubPath(pt);
-        }
-        g.setColour(j?t.mod:t.accent);g.strokePath(curve,PathStrokeType(1.7f));
-    }
-    g.setColour(Colours::white);g.drawVerticalLine(1116+roundToInt(jlimit(0.f,40.f,visual.distance)*5.4f),80,163);
-    g.setColour(rgb(0x35404d));g.drawHorizontalLine(189,1094,1354);
-    text(g,"OUTPUT   /   dBFS",1104,194,121,22,dim,11,true);
-    text(g,"BED",1236,194,39,22,t.accent,11,true);text(g,"HEIGHT",1279,194,59,22,t.mod,11,true);
-    for(int d:{0,-6,-18,-36,-60})text(g,String(d),1096,222-5*d,26,14,dim,10.5f,true);
-    for(int i=0;i<16;++i)
-    {
-        const int x=1125+14*i;
-        const orbitalis::OutputSpeaker* sp=nullptr;
-        for(int n=0;n<fmt.speakerCount;++n)if(fmt.speakers[size_t(n)].channel==i)sp=&fmt.speakers[size_t(n)];
-        Colour colour=sp&&sp->isHeight?t.mod:t.accent;
-        float v=norm(db(visual.speakerLevels[size_t(i)]));
-        for(int led=0;led<20;++led)
-        {
-            const bool lit=sp&&20*v>float(led);
-            g.setColour(lit?(led==19?rgb(0xff6354):colour):rgb(sp?0x1b232e:0x10151b));
-            g.fillRect(x,516-led*15,11,12);
-        }
-        if(!sp)continue;
-        if(peaks[size_t(i)]>0){g.setColour(Colours::white);g.fillRect(x,527-roundToInt(peaks[size_t(i)]*298),11,2);}
-        text(g,sp->label,x-7,528+(i%2)*10,25,11,colour,10,true);
-    }
-}
-
-Observatory::Point Observatory::project(float x,float z,float y) const
-{
-    if(!dome)return {549+210*x/range,300-210*z/range};
-    const float s=std::sin(yaw),c=std::cos(yaw);
-    const float u=jmin(260.f,225.f/(1.415f*std::sin(pitch)+.375f*std::cos(pitch)))/range;
-    return {549+u*(c*x-s*z),300+.375f*range*u*std::cos(pitch)-u*((s*x+c*z)*std::sin(pitch)+y*std::cos(pitch))};
-}
-Observatory::Point Observatory::handle(int i) const
-{
-    const auto& m=workingStack.modifiers[size_t(i)];
-    switch(m.type)
-    {
-        case MT::wind:return project(m.velocityX,m.velocityZ);
-        case MT::vortex:return project(m.vortexCenterX,m.vortexCenterZ);
-        case MT::tether:return project(m.tetherAnchorX,m.tetherAnchorZ);
-        case MT::random:case MT::turbulence:break;
-    }
-    return {-100,-100};
-}
-void Observatory::drawStage(Graphics& g)
-{
-    Graphics::ScopedSaveState save(g);g.reduceClipRegion(6,50,1087,500);
-    const auto& t=skin.t;
-    auto circle=[&](Point p,float r,Colour colour,float stroke=0.f)
-    {
-        g.setColour(colour);auto box=Rectangle<float>(2*r,2*r).withCentre(p);
-        if(stroke>0)g.drawEllipse(box,stroke);else g.fillEllipse(box);
-    };
-    auto line=[&](Point p,Point q,Colour colour,float w=1.f){g.setColour(colour);g.drawLine({p,q},w);};
-    auto polar=[](float a,float r){return Point(r*std::sin(a),r*std::cos(a));};
-    const auto minor=rgb(0x10171f),major=rgb(0x1b2a37),dim=rgb(0x899ead);
-    const Point origin=project(0,0);
-    if(!dome)
-    {
-        for(int i=-25;i<=25;++i)
-        {
-            g.setColour(i%5?minor:major);g.drawVerticalLine(549+i*21,50,550);
-            g.drawHorizontalLine(300+i*21,6,1093);
-        }
-        for(int i=1;i<=4;++i)circle(origin,52.5f*i,i==4?rgb(0x405263):major,1);
-        for(int i=0;i<360;i+=10)
-        {
-            auto v=polar(degreesToRadians(float(i)),1);
-            v.y=-v.y;
-            line(origin+v*210.f,origin+v*(i%30?215.f:220.f),dim);
-            if(i%30==0)
-            {
-                auto p=origin+v*235.f;
-                text(g,String(i)+String::fromUTF8("°"),roundToInt(p.x)-18,roundToInt(p.y)-7,36,14,dim,11,true);
-            }
-        }
-        if(views[2].getToggleState())
-        {
-            const auto now=Time::getMillisecondCounterHiRes()*.001;
-            for(const auto& wave:waves)
-            {
-                float r=float((now-wave.time)*343/32)*210/range;
-                circle(project(wave.centre.x,wave.centre.y),r,t.mod.withAlpha(jlimit(0.f,.24f,.24f-r/2500)),1);
-            }
-        }
-        auto centre=project(float(knobs[3].getValue()),float(knobs[5].getValue()));
-        float r=float(knobs[2].getValue())*210/range;
-        circle(centre,r,t.accent.withAlpha(.65f),1.3f);
-        line(centre.translated(-11,0),centre.translated(11,0),t.accent,2);
-        line(centre.translated(0,-11),centre.translated(0,11),t.accent,2);
-        g.setColour(t.accent);g.drawRect(centre.x+r-5,centre.y-5,10.f,10.f,2.f);
-        for(int i=0;i<workingStack.count;++i)
-        {
-            auto& m=workingStack.modifiers[size_t(i)];if(!m.enabled)continue;
-            auto p=handle(i);auto colour=tone(m.type);
-            g.setColour(colour);
-            if(m.type==MT::vortex)
-            {
-                Path contour,dashed;
-                float radius=m.vortexRadius*210/range;
-                contour.addEllipse(p.x-radius,p.y-radius,2*radius,2*radius);
-                const float pattern[]{5,5};PathStrokeType(1).createDashedStroke(dashed,contour,pattern,2);
-                g.fillPath(dashed);circle(p,8,colour,2);
-            }
-            else if(m.type==MT::wind)
-            {
-                if(p!=origin)g.drawArrow({origin,p},1.8f,10,13);
-                circle(p,4,colour);
-            }
-            else if(m.type==MT::tether)g.drawRect(p.x-13,p.y-13,26.f,26.f,1.6f);
-            else continue;
-            text(g,String(i+1),roundToInt(p.x)+10,roundToInt(p.y)-22,16,15,colour,11,true);
-        }
-    }
-    else
-    {
-        for(int i=-10;i<=10;++i)
-        {
-            float v=range*i/10;
-            line(project(v,-range),project(v,range),i%5?major:rgb(0x35465b));
-            line(project(-range,v),project(range,v),i%5?major:rgb(0x35465b));
-        }
-        for(float v:{-range,range})
-        {
-            float h=range*.75f;
-            line(project(v,-range,h),project(v,range,h),dim);
-            line(project(-range,v,h),project(range,v,h),dim);
-            for(float z:{-range,range})line(project(v,z),project(v,z,h),rgb(0x374556));
-        }
-    }
-    const auto& fmt=orbitalis::getOutputFormatInfo(visual.outputFormat);
-    for(int i=0;i<fmt.speakerCount;++i)
-    {
-        const auto& sp=fmt.speakers[size_t(i)];if(sp.isLfe)continue;
-        auto v=polar(degreesToRadians(sp.azimuthDegrees),range*(sp.isHeight?.66f:.9f));
-        auto p=project(v.x,v.y,sp.isHeight?range*.66f:0.f);
-        const auto colour=sp.isHeight?t.mod:t.accent;
-        if(dome&&sp.isHeight)line(project(v.x,v.y,range*.75f),p,dim);
-        float a=norm(db(visual.speakerLevels[size_t(sp.channel)]));
-        for(int j=1;j<=4;++j)circle(p,6+float(j)*a*6,colour.withAlpha(.10f*a));
-        circle(p,5,colour,1.4f);circle(p,3,colour.withAlpha(a));
-        text(g,sp.label,roundToInt(p.x)-15,roundToInt(p.y)+6,30,13,colour,11,true);
-    }
-    Point last;
-    for(size_t i=0;i<history.size();++i)
-    {
-        auto v=history[i];auto p=project(v[0],v[2],v[1]);
-        if(i)line(last,p,t.accent.withAlpha(.75f*float(i)/float(history.size())),1.6f);
-        last=p;
-    }
-    for(int i=visual.particleCount-1;i>=0;--i)
-    {
-        auto v=visual.particlePositions[size_t(i)];auto p=project(v[0],v[2],v[1]);auto colour=i?t.mod:t.accent;
-        if(dome)
-        {
-            auto floorPoint=project(v[0],v[2]);line(p,floorPoint,colour.withAlpha(.45f));
-            g.setColour(colour.withAlpha(.22f));g.fillEllipse(floorPoint.x-6,floorPoint.y-3,12,6);
-        }
-        circle(p,i?7.f:14.f,colour.withAlpha(.16f));circle(p,i?3.f:6.f,colour);
-        if(!i){circle(p,2,Colours::white);text(g,"P1",roundToInt(p.x)+6,roundToInt(p.y)-19,24,14,Colours::white,12,true);}
-    }
-    auto v=visual.position;
-    auto f=[](float n){return String(n,2);};
-    String lines[]{
-        "P1   X "+f(v[0])+"   Y "+f(v[1])+"   Z "+f(v[2])+" m    |    AZ "+f(visual.azimuthDegrees)+"   EL "+f(visual.elevationDegrees)+"   DIST "+f(visual.distance)+" m",
-        "DOP "+String(visual.dopplerRatio,3)+"   DELAY "+f(visual.dopplerDelayMs)+" ms   |   ATT "+f(orbitalis::acoustics::distanceGainDb(visual.distance,float(knobs[11].getValue())))+" dB   AIR "+f(visual.airCutoffHz*.001f)+" kHz   ENV "+String(roundToInt(100*visual.energyEnvelope))+"%"};
-    for(int i=0;i<2;++i)
-    {
-        g.setColour(rgb(0x080a0e).withAlpha(.87f));g.fillRect(18,60+17*i,520,17);
-        auto left=lines[i].upToFirstOccurrenceOf("|",false,false);
-        auto right=lines[i].fromFirstOccurrenceOf("|",false,false).trim();
-        text(g,left,24,60+17*i,222,17,i?dim:t.digits,11.8f,true,Justification::centredLeft);
-        text(g,"|  "+right,250,60+17*i,288,17,i?dim:t.mod,11.8f,true,Justification::centredLeft);
-    }
-    text(g,dome?"DOME    /    DRAG TO ROTATE":"XZ    /    FRONT +Z      RIGHT +X",24,510,280,22,dim,11,true,Justification::centredLeft);
-    text(g,dome?"Y    /    ELEVATION":views[2].getToggleState()?"WAVE    343 m/s    /    1:32":"WAVE    OFF",825,510,245,22,dim,11,true,Justification::centredRight);
-}
-
-void Observatory::mouseWheelMove(const MouseEvent& e,const MouseWheelDetails& w)
-{
-    if(Rectangle<int>(454,625,526,37).contains(e.getPosition()))
-    {
-        firstSlot=jlimit(0,jmax(0,workingStack.count-4),firstSlot+(w.deltaX+w.deltaY<0?1:-1));
-        repaint();
-    }
-}
-void Observatory::mouseDown(const MouseEvent& e)
-{
-    if(Rectangle<int>(477,626,480,34).contains(e.getPosition()))
-    {
-        const int i=firstSlot+(e.x-477)/120;
-        if(i>=workingStack.count)return;
-        const int x=(e.x-477)%120;
-        auto& m=workingStack.modifiers[size_t(i)];
-        if(e.mods.isPopupMenu())
-        {
-            PopupMenu menu;menu.setLookAndFeel(&skin);
-            menu.addItem(toggleEffect,m.enabled?"Bypass":"Enable");
-            menu.addItem(duplicateEffect,"Duplicate",workingStack.canAdd());
-            menu.addItem(restoreDefaults,"Restore Defaults");
-            menu.addItem(resetFields,"Reset All Fields");
-            menu.showMenuAsync(PopupMenu::Options().withTargetComponent(this).withTargetScreenArea({e.getScreenX(),e.getScreenY(),1,1}),
-                [safe=Component::SafePointer<Observatory>(this),id=m.id](int action){if(safe&&action)safe->applyModifierAction(id,action);});
-        }
-        else if(x<18)applyModifierAction(m.id,toggleEffect);
-        else if(x>=99)removeModifier(i);
-        else {selectedModifierIndex=i;updateModifierControls();repaint();}
+        repaint (452, 654, 542, 182);
         return;
     }
-    if(!Rectangle<int>(6,50,1087,500).contains(e.getPosition()))return;
-    if(dome){drag=-4;oldYaw=yaw;oldPitch=pitch;return;}
-    auto centre=project(float(knobs[3].getValue()),float(knobs[5].getValue()));
-    const auto p=e.position;
-    // Separate coincident targets by their drawn contours.
-    float best=9;
-    drag=-1;
-    auto candidate=[&](int target,float d){if(d<best){best=d;drag=target;}};
-    candidate(-2,p.getDistanceFrom(centre));
-    candidate(-3,p.getDistanceFrom(centre.translated(float(knobs[2].getValue())*210/range,0)));
-    for(int i=0;i<workingStack.count;++i)
+
+    const auto& m = workingStack.modifiers[size_t (selectedModifierIndex)];
+    const auto& spec = modifierTypeSpec (m.type);
+    const int n = spec.parameterCount;
+
+    // Left 3 x 2 spacious grid for up to 6 modifier parameters
+    for (int i = 0; i < n; ++i)
     {
-        auto& m=workingStack.modifiers[size_t(i)];
-        if(!m.enabled||m.type==MT::random||m.type==MT::turbulence)continue;
-        auto delta=p-handle(i);float d=delta.getDistanceFromOrigin();
-        if(m.type==MT::tether)d=std::abs(jmax(std::abs(delta.x),std::abs(delta.y))-13);
-        if(m.type==MT::vortex)d=std::abs(d-8);
-        if(m.type==MT::wind)d=std::abs(d-3);
-        if(i==selectedModifierIndex)d-=.1f;
-        if(handle(i).getDistanceFrom(centre)>16.f && delta.getDistanceFromOrigin()<6.f)
-            d=jmin(d,delta.getDistanceFromOrigin());
-        candidate(i,d);
+        auto& e = force[size_t (i)];
+        const auto& s = spec.parameters[i];
+        auto label = String::fromUTF8 (s.label);
+        e.caption = label.upToFirstOccurrenceOf (" (", false, false);
+        e.unit = " " + label.fromFirstOccurrenceOf ("(", false, false).dropLastCharacters (1);
+        e.setName (label);
+        e.setRange (s.minimum, s.maximum, s.interval);
+        e.setDoubleClickReturnValue (true, getModifierFieldValue (i, true));
+        e.setValue (getModifierFieldValue (i), dontSendNotification);
+
+        if (n <= 2)
+        {
+            // Center the 2 knobs gracefully in the left panel
+            e.setBounds (522 + i * 144, 706, 126, 98);
+        }
+        else
+        {
+            const int col = i % 3;
+            const int row = i / 3;
+            e.setBounds (464 + col * 127, 675 + row * 79, 122, 76);
+        }
+        e.setVisible (true);
     }
-    if(drag>=0){selectedModifierIndex=drag;updateModifierList();updateModifierControls();}
-    if(drag==-2){param("centerX").beginChangeGesture();param("centerZ").beginChangeGesture();}
-    if(drag==-3)param("radius").beginChangeGesture();
+
+    // Right 1 x 2 fixed modulation column (ENV MIX top, SLOT strength bottom)
+    force[6].setValue (m.energyAmount * 100.0, dontSendNotification);
+    force[7].bind (audioProcessor.fieldParameter (5 + selectedModifierIndex));
+    force[6].setBounds (862, 675, 122, 76);
+    force[7].setBounds (862, 754, 122, 76);
+    force[6].setVisible (true);
+    force[7].setVisible (true);
+
+    repaint (452, 654, 542, 182);
 }
-void Observatory::mouseDrag(const MouseEvent& e)
+
+//==============================================================================
+// 30 Hz Timer — ONLY repaints isolated opaque sub-components & dirty knobs
+//==============================================================================
+void Observatory::timerCallback()
 {
-    if(drag==-1)return;
-    if(drag==-4)
+    if (lastSeenRevision != audioProcessor.getModifierStackRevision())
     {
-        yaw=oldYaw+float(e.getDistanceFromDragStartX())*.009f;
-        pitch=jlimit(.08f,1.25f,oldPitch-float(e.getDistanceFromDragStartY())*.007f);
+        if (drag >= 0)
+            drag = -1;
+        loadStackFromProcessor();
     }
-    const auto v=(e.position-Point(549,300))*(range/210);
-    auto set=[this](const char* id,float value){auto& p=param(id);p.setValueNotifyingHost(p.convertTo0to1(value));};
-    if(drag==-2){set("centerX",v.x);set("centerZ",-v.y);}
-    if(drag==-3)set("radius",v.getDistanceFrom({float(knobs[3].getValue()),-float(knobs[5].getValue())}));
-    if(drag>=0&&drag<workingStack.count)
+
+    const int previousFormat = visual.outputFormat;
+    visual = audioProcessor.getVisualState();
+    if (visual.outputFormat != previousFormat)
+        repaint (162, 10, 72, 24);
+
+    // Compact directional trails
+    primaryTrail.push_back (visual.position);
+    while (primaryTrail.size() > maxPrimaryTrail)
+        primaryTrail.pop_front();
+
+    for (int i = 1; i < orbitalis::maxParticles; ++i)
     {
-        auto& m=workingStack.modifiers[size_t(drag)];
-        float maxValue=m.type==MT::wind?50.f:20.f;
-        setModifierFieldValue(0,jlimit(-maxValue,maxValue,v.x));
-        setModifierFieldValue(m.type==MT::vortex?1:2,jlimit(-maxValue,maxValue,-v.y));
+        auto& tr = swarmTrails[size_t (i)];
+        if (i < visual.particleCount)
+        {
+            tr.push_back (visual.particlePositions[size_t (i)]);
+            while (tr.size() > maxSwarmTrail)
+                tr.pop_front();
+        }
+        else if (! tr.empty())
+        {
+            tr.clear();
+        }
+    }
+
+    // Continuous smooth meters with ballistic decay + peak hold + clip indicator
+    for (size_t i = 0; i < 16; ++i)
+    {
+        const float linear = visual.speakerLevels[i];
+        const float v = norm (db (linear));
+        if (v >= smoothLevels[i])
+            smoothLevels[i] = v;
+        else
+            smoothLevels[i] = jmax (0.0f, smoothLevels[i] * 0.84f + v * 0.16f);
+
+        if (v >= peaks[i])
+        {
+            peaks[i] = v;
+            hold[i] = 28;
+        }
+        else if (hold[i] > 0)
+        {
+            --hold[i];
+        }
+        else
+        {
+            peaks[i] = jmax (0.0f, peaks[i] - 0.014f);
+        }
+
+        if (linear >= 0.944f) // >= -0.5 dBFS
+            clipHold[i] = 45;
+        else if (clipHold[i] > 0)
+            --clipHold[i];
+    }
+
+    std::rotate (samples.begin(), samples.begin() + 1, samples.end());
+    std::rotate (envelopes.begin(), envelopes.begin() + 1, envelopes.end());
+    samples.back() = norm (visual.inputLevelDb);
+    envelopes.back() = visual.energyEnvelope;
+
+    if (! poolDeckActive)
+    {
+        if (isPositiveAndBelow (selectedModifierIndex, workingStack.count))
+        {
+            const bool active = workingStack.modifiers[size_t (selectedModifierIndex)].enabled;
+            const float modAmt = active ? visual.energyEnvelope * float (force[6].getValue() * 0.01) : 0.0f;
+            for (auto& e : force)
+                if (e.isVisible())
+                    e.setModulation (modAmt);
+        }
+        knobs[kEnergyThreshold].setModulation (visual.energyEnvelope);
+        envScopeView.repaint();
+    }
+
+    stageView.repaint();
+}
+
+//==============================================================================
+// Faceplate Paint (Static — NEVER repainted at 30 Hz!)
+//==============================================================================
+void Observatory::paint (Graphics& g)
+{
+    auto& t = skin.t;
+
+    // Top bar metal
+    metal (g, { 0, 0, 1360, 44 }, t);
+
+    // Subtle hardware hex screws
+    for (int x : { 14, 1344 })
+    {
+        g.setColour (t.edge);
+        g.fillEllipse (float (x - 8), 15.0f, 16.0f, 16.0f);
+        g.setColour (t.base);
+        g.fillEllipse (float (x - 8), 14.0f, 16.0f, 16.0f);
+        g.setColour (t.cap.brighter (0.3f));
+        g.fillEllipse (float (x - 6), 16.0f, 12.0f, 12.0f);
+        Path hex;
+        hex.addPolygon ({ float (x), 22.0f }, 6, 3.5f);
+        g.setColour (rgb (0x090b0d));
+        g.fillPath (hex);
+    }
+
+    // Top bar section dividers
+    for (int x : { 154, 294, 639, 750, 1068, 1274 })
+    {
+        g.setColour (t.base);
+        g.drawVerticalLine (x, 10, 34);
+        g.setColour (t.edge);
+        g.drawVerticalLine (x + 1, 10, 34);
+    }
+
+    // ORBITALIS wordmark (G14 Sound Studio logo resides cleanly in Settings)
+    text (g, "ORBITALIS", 28, 2, 120, 40, t.ink, 21.5f, false, Justification::centredLeft);
+
+    // Output layout readout
+    well (g, { 164, 12, 66, 20 }, t);
+    text (g, orbitalis::getOutputFormatInfo (visual.outputFormat).name, 165, 12, 64, 20, t.mod, 11.5f, true);
+
+    // Middle bezel surrounding opaque stageView
+    metal (g, { 0, 44, 1360, 512 }, t);
+    g.setColour (t.base);
+    g.drawRect (4, 48, 1352, 504, 2);
+
+    // Bottom console deck
+    drawConsole (g);
+}
+
+void Observatory::drawConsole (Graphics& g)
+{
+    auto& t = skin.t;
+    metal (g, { 0, 556, 1360, 284 }, t);
+
+    if (poolDeckActive)
+    {
+        // Swappable Sample Pool Deck (Phase 3 Architecture)
+        const Rectangle<int> deckBox (6, 558, 1348, 278);
+        metal (g, deckBox, t);
+        g.setColour (t.accent.withAlpha (0.8f));
+        g.drawRect (deckBox, 1);
+
+        g.setColour (t.base.withAlpha (0.7f));
+        g.drawHorizontalLine (588, 6.0f, 1354.0f);
+        g.setColour (t.edge);
+        g.drawHorizontalLine (589, 6.0f, 1354.0f);
+
+        text (g, String::fromUTF8 ("SAMPLE POOL   \xc2\xb7   MULTI-SAMPLE PARTICLE ENGINE"),
+              22, 558, 460, 30, t.ink, 14.0f, false, Justification::centredLeft);
+        text (g, "PHASE 3 DECK SLOT  (READY)", 1080, 558, 256, 30, t.accent, 11.5f, true, Justification::centredRight);
+
+        // Left drop zone preview
+        const Rectangle<int> dropZone (24, 604, 640, 162);
+        well (g, dropZone, t);
+        g.setColour (t.edge.withAlpha (0.45f));
+        g.drawRect (dropZone.reduced (8), 1);
+        text (g, "DRAG & DROP AUDIO CLIPS HERE  (WAV / AIFF / FLAC)",
+              dropZone.getX(), dropZone.getY() + 48, dropZone.getWidth(), 26, t.digits.withAlpha (0.85f), 13.0f, true);
+        text (g, "Local path references  |  Level Trigger + MIDI Trigger + Loop Modes",
+              dropZone.getX(), dropZone.getY() + 78, dropZone.getWidth(), 22, t.ink.withAlpha (0.55f), 11.5f);
+
+        // Right per-particle randomization preview
+        const Rectangle<int> randZone (684, 604, 650, 162);
+        well (g, randZone, t);
+        text (g, "PER-PARTICLE RANDOMIZATION  (PHASE 3)", 700, 612, 340, 22, t.mod, 11.5f, true, Justification::centredLeft);
+        const char* randLabels[] { "START OFFSET", "VELOCITY / GAIN", "MICRO PITCH", "ENVELOPE SHAPE" };
+        for (int i = 0; i < 4; ++i)
+        {
+            const Rectangle<int> slot (702 + i * 156, 646, 144, 102);
+            g.setColour (rgb (0x161d27));
+            g.fillRoundedRectangle (slot.toFloat(), 6.0f);
+            g.setColour (t.edge.withAlpha (0.4f));
+            g.drawRoundedRectangle (slot.toFloat(), 6.0f, 1.0f);
+            text (g, randLabels[i], slot.getX() + 4, slot.getY() + 14, slot.getWidth() - 8, 20, t.digits.withAlpha (0.8f), 10.5f, true);
+            text (g, "READY", slot.getX(), slot.getY() + 50, slot.getWidth(), 22, t.ink.withAlpha (0.4f), 11.0f, true);
+        }
+        return;
+    }
+
+    // --- LIVE Mode Console: 3 balanced modules ---
+    const Rectangle<int> box01 (6,    558, 440, 278);
+    const Rectangle<int> box02 (452,  558, 542, 278);
+    const Rectangle<int> box03 (1000, 558, 354, 278);
+
+    for (auto box : { box01, box02, box03 })
+    {
+        metal (g, box, t);
+        g.setColour (t.base.withAlpha (0.7f));
+        g.drawHorizontalLine (587, float (box.getX()), float (box.getRight()));
+        g.setColour (t.edge);
+        g.drawHorizontalLine (588, float (box.getX()), float (box.getRight()));
+    }
+    g.setColour (t.accent);
+    g.drawRect (box02, 2);
+
+    // 01 Header & internal symmetric grouping dividers
+    text (g, String::fromUTF8 ("01   \xc2\xb7   ORBIT & SWARM"), 18, 558, 220, 29, t.ink, 13.5f, false, Justification::centredLeft);
+    text (g, "ORBIT  |  CENTER XYZ", 252, 558, 182, 29, t.ink.withAlpha (0.62f), 10.2f, true, Justification::centredRight);
+
+    // Subtle horizontal separator between Row 1 (Orbit/Center) and Row 2 (Radius/Swarm)
+    g.setColour (t.base.withAlpha (0.55f));
+    g.drawHorizontalLine (712, 16.0f, 436.0f);
+    g.setColour (t.edge.withAlpha (0.45f));
+    g.drawHorizontalLine (713, 16.0f, 436.0f);
+
+    // Subtle vertical sub-group hairlines (Orbit | Center XYZ on row 1, Radius | Spread on row 2)
+    g.setColour (t.base.withAlpha (0.45f));
+    g.drawVerticalLine (183, 602, 704);
+    g.drawVerticalLine (99,  722, 826);
+    g.setColour (t.edge.withAlpha (0.35f));
+    g.drawVerticalLine (184, 602, 704);
+    g.drawVerticalLine (100, 722, 826);
+
+    // 02 UFI Header & Slot Strip
+    text (g, String::fromUTF8 ("02   \xc2\xb7   UNIFIED FORCE INSPECTOR"), 464, 558, 300, 29, t.ink, 13.5f, false, Justification::centredLeft);
+    text (g, String (workingStack.count).paddedLeft ('0', 2) + " / 16", 900, 558, 84, 29, t.ink, 11.8f, true, Justification::centredRight);
+
+    well (g, { 485, 620, 476, 34 }, t);
+    for (int i = 0; i < 4; ++i)
+    {
+        const int x = 485 + i * 119;
+        const int index = firstSlot + i;
+        if (index >= workingStack.count)
+        {
+            text (g, "--", x, 621, 119, 32, t.digits.withAlpha (0.22f), 12.0f, true);
+            continue;
+        }
+        const auto& m = workingStack.modifiers[size_t (index)];
+        const auto colour = m.enabled ? tone (m.type) : rgb (0x737981);
+        if (index == selectedModifierIndex)
+        {
+            g.setColour (colour.withAlpha (0.14f));
+            g.fillRect (x, 621, 118, 32);
+            g.setColour (colour);
+            g.drawRect (x, 621, 118, 32);
+        }
+        g.setColour (colour);
+        g.fillEllipse (float (x + 6), 633.0f, 8.0f, 8.0f);
+        const auto strength = audioProcessor.fieldParameter (index + 5).get();
+        auto label = String (index + 1) + "." + String (modifierTypeSpec (m.type).shortName).toUpperCase();
+        if (std::abs (strength - 100.0f) > 0.004f)
+            label += String::fromUTF8 (" \xc3\x97") + String (strength * 0.01f, 2);
+        text (g, label, x + 17, 621, 82, 32, colour, 11.2f);
+        text (g, String::fromUTF8 ("\xc3\x97"), x + 99, 621, 19, 32, t.digits, 15.0f);
+    }
+
+    if (isPositiveAndBelow (selectedModifierIndex, workingStack.count))
+    {
+        const auto& m = workingStack.modifiers[size_t (selectedModifierIndex)];
+        text (g, "SLOT " + String (selectedModifierIndex + 1) + "  /  "
+                     + String (modifierTypeSpec (m.type).name).toUpperCase()
+                     + (m.enabled ? "   ON" : "   BYPASS"),
+              464, 656, 360, 17, t.ink, 11.0f, true, Justification::centredLeft);
+        text (g, "MODULATION", 862, 656, 122, 17, t.ink.withAlpha (0.78f), 10.5f, true, Justification::centred);
+
+        // Clean vertical divider between left 3x2 force params and right 1x2 ENV MIX / SLOT
+        g.setColour (t.base.withAlpha (0.65f));
+        g.drawVerticalLine (854, 676, 828);
+        g.setColour (t.edge.withAlpha (0.5f));
+        g.drawVerticalLine (855, 676, 828);
+    }
+    else
+    {
+        text (g, "NO ACTIVE FORCE SLOTS", 464, 718, 518, 24, t.ink, 14.5f, true);
+        text (g, "Click a force button above or choose a modifier preset",
+              464, 744, 518, 22, t.ink.withAlpha (0.68f), 12.5f);
+    }
+
+    // 03 Acoustics & Env Header
+    text (g, String::fromUTF8 ("03   \xc2\xb7   ACOUSTICS & ENV"), 1012, 558, 206, 29, t.ink, 13.5f, false, Justification::centredLeft);
+}
+
+void Observatory::paintEnvScope (Graphics& g)
+{
+    auto& t = skin.t;
+    const auto b = envScopeView.getLocalBounds();
+    well (g, b, t);
+
+    for (int j = 0; j < 2; ++j)
+    {
+        Path path;
+        for (size_t i = 0; i < samples.size(); ++i)
+        {
+            const float v = j ? envelopes[i] : samples[i];
+            const Point pt (5.0f + float (i), 31.0f - 28.0f * v);
+            if (i == 0) path.startNewSubPath (pt);
+            else        path.lineTo (pt);
+        }
+        g.setColour (j ? t.accent : t.mod);
+        g.strokePath (path, PathStrokeType (1.35f));
+    }
+
+    const float y = 31.0f - 28.0f * norm (float (knobs[kEnergyThreshold].getValue()));
+    g.setColour (t.digits.withAlpha (0.7f));
+    const float dash[] { 3.0f, 4.0f };
+    g.drawDashedLine ({ 5.0f, y, float (b.getWidth() - 5), y }, dash, 2);
+}
+
+//==============================================================================
+// Stage + Right Meters (inside opaque StageViewport: 1348 x 500)
+//==============================================================================
+void Observatory::paintStageAndMeters (Graphics& g)
+{
+    g.fillAll (rgb (0x080a0e));
+    g.setColour (rgb (0x2f3946));
+    g.drawVerticalLine (stageW, 0, stageH);
+
+    drawStage (g);
+    drawMeters (g);
+}
+
+Observatory::Point Observatory::project (float x, float z, float y) const
+{
+    if (! dome)
+        return { stageCx + stageRadiusPx * x / range, stageCy - stageRadiusPx * z / range };
+
+    const float s = std::sin (yaw);
+    const float c = std::cos (yaw);
+    const float u = jmin (252.0f, 220.0f / (1.415f * std::sin (pitch) + 0.375f * std::cos (pitch))) / range;
+    return {
+        stageCx + u * (c * x - s * z),
+        stageCy + 0.375f * range * u * std::cos (pitch) - u * ((s * x + c * z) * std::sin (pitch) + y * std::cos (pitch))
+    };
+}
+
+float Observatory::depthFactor (float x, float y, float z) const
+{
+    if (dome)
+    {
+        // Positive depth = closer to camera along rotated view vector
+        const float viewZ = (std::sin (yaw) * x + std::cos (yaw) * z) * std::cos (pitch)
+                            - y * std::sin (pitch);
+        const float normDepth = jlimit (-1.0f, 1.0f, -viewZ / jmax (1.0f, range));
+        return jlimit (0.68f, 1.38f, 1.0f + 0.35f * normDepth);
+    }
+    // In 2D top-down view: closer to listener & higher elevation (+Y) scale slightly larger
+    const float dist = std::hypot (x, z);
+    const float nearBoost = 1.0f - 0.28f * jlimit (0.0f, 1.0f, dist / jmax (1.0f, range));
+    const float elevBoost = 0.22f * jlimit (-1.0f, 1.0f, y / jmax (1.0f, range));
+    return jlimit (0.72f, 1.38f, nearBoost + elevBoost);
+}
+
+Observatory::Point Observatory::handle (int i) const
+{
+    const auto& m = workingStack.modifiers[size_t (i)];
+    switch (m.type)
+    {
+        case MT::wind:   return project (m.velocityX, m.velocityZ);
+        case MT::vortex: return project (m.vortexCenterX, m.vortexCenterZ);
+        case MT::tether: return project (m.tetherAnchorX, m.tetherAnchorZ);
+        case MT::random:
+        case MT::turbulence:
+            break;
+    }
+    return { -100.0f, -100.0f };
+}
+
+void Observatory::drawStage (Graphics& g)
+{
+    Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (0, 0, stageW, stageH);
+
+    const auto& t = skin.t;
+    auto circle = [&] (Point p, float r, Colour colour, float stroke = 0.0f)
+    {
+        g.setColour (colour);
+        const auto box = Rectangle<float> (2.0f * r, 2.0f * r).withCentre (p);
+        if (stroke > 0.0f) g.drawEllipse (box, stroke);
+        else               g.fillEllipse (box);
+    };
+    auto line = [&] (Point p, Point q, Colour colour, float w = 1.0f)
+    {
+        g.setColour (colour);
+        g.drawLine ({ p, q }, w);
+    };
+    auto polar = [] (float a, float r) { return Point (r * std::sin (a), r * std::cos (a)); };
+
+    const auto minor = rgb (0x0f161f);
+    const auto major = rgb (0x1a2634);
+    const auto dim   = rgb (0x7f93a6);
+    const Point origin = project (0.0f, 0.0f);
+
+    // 1. Background Grid (respects UserSettings::gridDensity)
+    if (! dome)
+    {
+        if (settings.gridDensity >= 1)
+        {
+            const int stepPx = settings.gridDensity == 2 ? 15 : 25;
+            const int count = stageW / (2 * stepPx) + 1;
+            for (int i = -count; i <= count; ++i)
+            {
+                const bool isMajor = (i % (settings.gridDensity == 2 ? 4 : 4)) == 0;
+                g.setColour (isMajor ? major : minor);
+                g.drawVerticalLine (roundToInt (stageCx) + i * stepPx, 0, stageH);
+                g.drawHorizontalLine (roundToInt (stageCy) + i * stepPx, 0, stageW);
+            }
+        }
+        else
+        {
+            // Low density: clean crosshair axes only
+            line ({ 0.0f, stageCy }, { float (stageW), stageCy }, major, 1.0f);
+            line ({ stageCx, 0.0f }, { stageCx, float (stageH) }, major, 1.0f);
+        }
+
+        const int rings = settings.gridDensity == 0 ? 2 : (settings.gridDensity == 2 ? 6 : 4);
+        for (int i = 1; i <= rings; ++i)
+        {
+            const float rr = stageRadiusPx * float (i) / float (rings);
+            circle (origin, rr, i == rings ? rgb (0x36485b) : major, 1.0f);
+        }
+
+        const int tickStep = settings.gridDensity == 0 ? 30 : 10;
+        for (int i = 0; i < 360; i += tickStep)
+        {
+            auto v = polar (degreesToRadians (float (i)), 1.0f);
+            v.y = -v.y;
+            line (origin + v * stageRadiusPx, origin + v * (i % 30 ? stageRadiusPx + 4.0f : stageRadiusPx + 9.0f), dim.withAlpha (0.65f));
+            if (i % 30 == 0)
+            {
+                const auto p = origin + v * (stageRadiusPx + 22.0f);
+                text (g, String (i) + String::fromUTF8 ("\xc2\xb0"),
+                      roundToInt (p.x) - 18, roundToInt (p.y) - 7, 36, 14, dim.withAlpha (0.72f), 10.5f, true);
+            }
+        }
+
+        // Orbit path & interactive center/radius handles
+        const auto centre = project (float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()));
+        const float r = float (knobs[kRadius].getValue()) * stageRadiusPx / range;
+        circle (centre, r, t.accent.withAlpha (0.48f), 1.25f);
+        line (centre.translated (-10.0f, 0.0f), centre.translated (10.0f, 0.0f), t.accent.withAlpha (0.85f), 1.6f);
+        line (centre.translated (0.0f, -10.0f), centre.translated (0.0f, 10.0f), t.accent.withAlpha (0.85f), 1.6f);
+        g.setColour (t.accent.withAlpha (0.85f));
+        g.drawRect (centre.x + r - 4.5f, centre.y - 4.5f, 9.0f, 9.0f, 1.6f);
+
+        // Force field handles (2D)
+        for (int i = 0; i < workingStack.count; ++i)
+        {
+            auto& m = workingStack.modifiers[size_t (i)];
+            if (! m.enabled)
+                continue;
+            const auto p = handle (i);
+            const auto colour = tone (m.type);
+            g.setColour (colour);
+            if (m.type == MT::vortex)
+            {
+                Path contour, dashed;
+                const float radiusPx = m.vortexRadius * stageRadiusPx / range;
+                contour.addEllipse (p.x - radiusPx, p.y - radiusPx, 2.0f * radiusPx, 2.0f * radiusPx);
+                const float pattern[] { 5.0f, 5.0f };
+                PathStrokeType (1.0f).createDashedStroke (dashed, contour, pattern, 2);
+                g.setColour (colour.withAlpha (0.55f));
+                g.fillPath (dashed);
+                circle (p, 7.5f, colour, 1.8f);
+            }
+            else if (m.type == MT::wind)
+            {
+                if (p != origin)
+                    g.drawArrow ({ origin, p }, 1.6f, 9.0f, 12.0f);
+                circle (p, 4.0f, colour);
+            }
+            else if (m.type == MT::tether)
+            {
+                g.drawRect (p.x - 12.0f, p.y - 12.0f, 24.0f, 24.0f, 1.5f);
+            }
+            else
+            {
+                continue;
+            }
+            text (g, String (i + 1), roundToInt (p.x) + 10, roundToInt (p.y) - 20, 16, 15, colour, 10.8f, true);
+        }
+    }
+    else
+    {
+        const int divs = settings.gridDensity == 0 ? 4 : (settings.gridDensity == 2 ? 16 : 10);
+        for (int i = -divs; i <= divs; ++i)
+        {
+            const float v = range * float (i) / float (divs);
+            const bool isMajor = (i == 0 || i == -divs || i == divs || (divs >= 10 && i % 5 == 0));
+            const auto col = isMajor ? rgb (0x2d3d4f) : rgb (0x16202b);
+            line (project (v, -range), project (v, range), col);
+            line (project (-range, v), project (range, v), col);
+        }
+        for (float v : { -range, range })
+        {
+            const float h = range * 0.75f;
+            line (project (v, -range, h), project (v, range, h), rgb (0x364759));
+            line (project (-range, v, h), project (range, v, h), rgb (0x364759));
+            for (float z : { -range, range })
+                line (project (v, z), project (v, z, h), rgb (0x2a3644));
+        }
+    }
+
+    // 2. Speaker Base Map — Muted, Low-Weight Architectural Backdrop
+    const auto& fmt = orbitalis::getOutputFormatInfo (visual.outputFormat);
+    const auto neutralBed = settings.bedSpeakerColour (rgb (0x64788c));
+    const auto neutralHeight = settings.heightSpeakerColour (rgb (0x507d96));
+
+    for (int i = 0; i < fmt.speakerCount; ++i)
+    {
+        const auto& sp = fmt.speakers[size_t (i)];
+        if (sp.isLfe)
+            continue;
+        const auto v = polar (degreesToRadians (sp.azimuthDegrees), range * (sp.isHeight ? 0.66f : 0.90f));
+        const auto p = project (v.x, v.y, sp.isHeight ? range * 0.66f : 0.0f);
+        const auto baseColour = sp.isHeight ? neutralHeight : neutralBed;
+
+        if (dome && sp.isHeight)
+            line (project (v.x, v.y, range * 0.75f), p, rgb (0x2c3a48), 1.0f);
+
+        const float a = smoothLevels[size_t (sp.channel)];
+        if (a > 0.02f)
+        {
+            const float glowR = 8.0f + a * 12.0f;
+            ColourGradient halo (baseColour.brighter (0.3f).withAlpha (0.26f * a), p.x, p.y,
+                                 baseColour.withAlpha (0.0f), p.x + glowR, p.y, true);
+            g.setGradientFill (halo);
+            g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
+        }
+
+        // Restrained outline ring + subtle fill on signal
+        circle (p, 4.0f, baseColour.withAlpha (0.45f + 0.45f * a), 1.15f);
+        if (a > 0.03f)
+            circle (p, 2.4f, baseColour.brighter (0.45f).withAlpha (0.85f * a));
+
+        text (g, sp.label, roundToInt (p.x) - 16, roundToInt (p.y) + 6, 32, 12,
+              baseColour.withAlpha (0.58f + 0.35f * a), 9.8f, true);
+    }
+
+    // 3. Vibrant Foreground Particles + Short Directional Trails + Depth Scaling
+    const auto primaryCol = settings.primaryParticleColour();
+    const auto swarmCol   = settings.swarmParticleColour();
+
+    // Short directional micro-trails for swarm particles
+    for (int pIdx = 1; pIdx < visual.particleCount; ++pIdx)
+    {
+        const auto& tr = swarmTrails[size_t (pIdx)];
+        if (tr.size() < 2)
+            continue;
+        Point prev = project (tr[0][0], tr[0][2], tr[0][1]);
+        for (size_t k = 1; k < tr.size(); ++k)
+        {
+            const Point cur = project (tr[k][0], tr[k][2], tr[k][1]);
+            const float frac = float (k) / float (tr.size());
+            line (prev, cur, swarmCol.withAlpha (0.34f * frac * frac), 0.7f + 0.9f * frac);
+            prev = cur;
+        }
+    }
+
+    // Short tapered directional comet tail for Primary Particle P1 (max 16 frames)
+    if (primaryTrail.size() >= 2)
+    {
+        Point prev = project (primaryTrail[0][0], primaryTrail[0][2], primaryTrail[0][1]);
+        for (size_t k = 1; k < primaryTrail.size(); ++k)
+        {
+            const Point cur = project (primaryTrail[k][0], primaryTrail[k][2], primaryTrail[k][1]);
+            const float frac = float (k) / float (primaryTrail.size());
+            line (prev, cur, primaryCol.withAlpha (0.72f * frac * frac), 0.8f + 2.0f * frac);
+            prev = cur;
+        }
+    }
+
+    // Depth-sort particles back-to-front so closer particles naturally occlude farther ones
+    std::array<int, orbitalis::maxParticles> order {};
+    std::iota (order.begin(), order.begin() + visual.particleCount, 0);
+    std::sort (order.begin(), order.begin() + visual.particleCount, [this] (int a, int b)
+    {
+        const auto& pa = visual.particlePositions[size_t (a)];
+        const auto& pb = visual.particlePositions[size_t (b)];
+        return depthFactor (pa[0], pa[1], pa[2]) < depthFactor (pb[0], pb[1], pb[2]);
+    });
+
+    for (int idx = 0; idx < visual.particleCount; ++idx)
+    {
+        const int i = order[size_t (idx)];
+        const auto v = visual.particlePositions[size_t (i)];
+        const auto p = project (v[0], v[2], v[1]);
+        const float df = depthFactor (v[0], v[1], v[2]);
+        const bool isPrimary = (i == 0);
+        const auto colour = isPrimary ? primaryCol : swarmCol;
+
+        if (dome)
+        {
+            const auto floorPt = project (v[0], v[2], 0.0f);
+            line (p, floorPt, colour.withAlpha (isPrimary ? 0.45f : 0.26f), isPrimary ? 1.1f : 0.85f);
+            g.setColour (colour.withAlpha (isPrimary ? 0.28f : 0.16f));
+            const float sr = (isPrimary ? 6.0f : 3.8f) * df;
+            g.fillEllipse (floorPt.x - sr, floorPt.y - sr * 0.48f, sr * 2.0f, sr * 0.96f);
+        }
+
+        const float coreR = (isPrimary ? 6.4f : 3.6f) * df;
+        const float glowR = coreR * (isPrimary ? 3.2f : 2.7f);
+
+        // Soft luminous radial glow
+        ColourGradient glow (colour.withAlpha (isPrimary ? 0.44f : 0.30f), p.x, p.y,
+                             colour.withAlpha (0.0f), p.x + glowR, p.y, true);
+        g.setGradientFill (glow);
+        g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
+
+        // Crisp high-saturation core
+        circle (p, coreR, colour);
+        circle (p, coreR * 0.45f, Colours::white.withAlpha (isPrimary ? 0.92f : 0.62f));
+
+        if (isPrimary)
+        {
+            text (g, "P1", roundToInt (p.x + coreR) + 3, roundToInt (p.y - coreR) - 12,
+                  24, 14, Colours::white, 11.5f, true, Justification::centredLeft);
+        }
+    }
+
+    // 4. Top-left Telemetry HUD
+    const auto v = visual.position;
+    auto fmtNum = [] (float n) { return String (n, 2); };
+    String lines[] {
+        "P1  X " + fmtNum (v[0]) + "  Y " + fmtNum (v[1]) + "  Z " + fmtNum (v[2])
+            + " m   |   AZ " + fmtNum (visual.azimuthDegrees) + "  EL " + fmtNum (visual.elevationDegrees)
+            + "  DIST " + fmtNum (visual.distance) + " m",
+        "DOP " + String (visual.dopplerRatio, 3) + "  DELAY " + fmtNum (visual.dopplerDelayMs)
+            + " ms   |   ATT " + fmtNum (orbitalis::acoustics::distanceGainDb (visual.distance, float (knobs[kDistanceGain].getValue())))
+            + " dB  AIR " + fmtNum (visual.airCutoffHz * 0.001f) + " kHz  ENV " + String (roundToInt (100.0f * visual.energyEnvelope)) + "%"
+    };
+    for (int i = 0; i < 2; ++i)
+    {
+        g.setColour (rgb (0x080a0e).withAlpha (0.86f));
+        g.fillRoundedRectangle (12.0f, 10.0f + 17.0f * float (i), 524.0f, 16.0f, 3.0f);
+        const auto left  = lines[i].upToFirstOccurrenceOf ("|", false, false);
+        const auto right = lines[i].fromFirstOccurrenceOf ("|", false, false).trim();
+        text (g, left,         18, 10 + 17 * i, 224, 16, i ? dim : t.digits, 11.4f, true, Justification::centredLeft);
+        text (g, "|  " + right, 244, 10 + 17 * i, 288, 16, i ? dim : t.mod,  11.4f, true, Justification::centredLeft);
+    }
+
+    // 5. Top-right Mouse-Wheel Zoom Range Pill (double-click to reset)
+    g.setColour (rgb (0x0c1118).withAlpha (0.84f));
+    g.fillRoundedRectangle (scalePillBounds.toFloat(), 11.0f);
+    g.setColour (rgb (0x364454).withAlpha (0.8f));
+    g.drawRoundedRectangle (scalePillBounds.toFloat(), 11.0f, 1.0f);
+    text (g, String (range, range < 10.0f ? 1 : 0) + " m",
+          scalePillBounds.getX() + 4, scalePillBounds.getY(), scalePillBounds.getWidth() - 8, scalePillBounds.getHeight(),
+          t.digits, 11.5f, true);
+
+    // 6. Footer hints
+    text (g, dome ? "3D VIEW   /   DRAG TO ORBIT CAMERA   /   WHEEL TO ZOOM"
+                  : "2D TOP-DOWN (XZ)   /   FRONT +Z   RIGHT +X   /   WHEEL TO ZOOM",
+          18, stageH - 28, 430, 20, dim.withAlpha (0.75f), 10.5f, true, Justification::centredLeft);
+    text (g, "DOUBLE-CLICK SCALE TO RESET", stageW - 210, stageH - 28, 196, 20,
+          dim.withAlpha (0.58f), 10.2f, true, Justification::centredRight);
+}
+
+//==============================================================================
+// Right Panel: Acoustics Curve (explicit m / dB / kHz axes) + Continuous Meter
+//==============================================================================
+void Observatory::drawMeters (Graphics& g)
+{
+    auto& t = skin.t;
+    using namespace orbitalis::acoustics;
+    const auto& fmt = orbitalis::getOutputFormatInfo (visual.outputFormat);
+    const auto dim = rgb (0x92a4b8);
+
+    // --- Top: Distance (dB) & Air Absorption (kHz) Response Plot ---
+    text (g, "DIST (dB)", 1072, 6, 100, 18, t.accent, 10.8f, true, Justification::centredLeft);
+    text (g, "AIR (kHz)", 1244, 6, 98, 18, t.mod, 10.8f, true, Justification::centredRight);
+
+    const Rectangle<int> plot (1102, 28, 202, 92);
+    g.setColour (rgb (0x0c1016));
+    g.fillRect (plot);
+
+    const float ceiling = maximumCutoffForRate (audioProcessor.getSampleRate());
+    const float ceilingKHz = ceiling * 0.001f;
+
+    // Plot grid + Left Y (dB) + Right Y (kHz) ticks
+    const int dbTicks[] { 0, -20, -40, -60 };
+    for (int i = 0; i < 4; ++i)
+    {
+        const float frac = float (i) / 3.0f;
+        const int y = plot.getY() + roundToInt (frac * float (plot.getHeight()));
+        g.setColour (rgb (0x1c2530));
+        g.drawHorizontalLine (y, float (plot.getX()), float (plot.getRight()));
+
+        // Left Y-axis: Distance Attenuation (dB)
+        text (g, String (dbTicks[i]), 1068, y - 7, 30, 14, t.accent.withAlpha (0.82f), 9.5f, true, Justification::centredRight);
+
+        // Right Y-axis: Air Cutoff (kHz)
+        const float khz = jmax (0.2f, ceilingKHz * (1.0f - frac));
+        const String khzLabel = khz >= 10.0f ? String (roundToInt (khz)) + "k"
+                                             : String (khz, 1) + "k";
+        text (g, khzLabel, plot.getRight() + 4, y - 7, 36, 14, t.mod.withAlpha (0.85f), 9.5f, true, Justification::centredLeft);
+    }
+
+    // X-axis grid & Distance ticks (0..40 m)
+    for (int i = 0; i <= 4; ++i)
+    {
+        const int x = plot.getX() + roundToInt (float (plot.getWidth()) * float (i) / 4.0f);
+        g.setColour (rgb (0x1c2530));
+        g.drawVerticalLine (x, float (plot.getY()), float (plot.getBottom()));
+        text (g, String (i * 10), x - 14, plot.getBottom() + 3, 28, 13, dim, 9.8f, true);
+    }
+    text (g, "DISTANCE (m)", plot.getX(), plot.getBottom() + 17, plot.getWidth(), 14, dim.withAlpha (0.78f), 9.8f, true);
+
+    g.setColour (rgb (0x2f3b49));
+    g.drawRect (plot);
+
+    // Distance Gain & Air Cutoff Curves
+    const float distSlope = float (knobs[kDistanceGain].getValue());
+    const float airAmt    = float (knobs[kAir].getValue() * 0.01);
+
+    for (int j = 0; j < 2; ++j)
+    {
+        Path curve;
+        for (int i = 0; i <= plot.getWidth(); ++i)
+        {
+            const float d = 40.0f * float (i) / float (plot.getWidth());
+            const float v = j ? jlimit (0.0f, 1.0f, airCutoffTarget (d, airAmt, ceiling) / ceiling)
+                              : norm (distanceGainDb (d, distSlope));
+            const Point pt (float (plot.getX() + i), float (plot.getBottom()) - float (plot.getHeight()) * v);
+            if (i == 0) curve.startNewSubPath (pt);
+            else        curve.lineTo (pt);
+        }
+        g.setColour (j ? t.mod : t.accent);
+        g.strokePath (curve, PathStrokeType (1.7f));
+    }
+
+    // Live distance cursor + curve intersection dots
+    const float clampedDist = jlimit (0.0f, 40.0f, visual.distance);
+    const float cursorX = float (plot.getX()) + (clampedDist / 40.0f) * float (plot.getWidth());
+    g.setColour (Colours::white.withAlpha (0.75f));
+    g.drawVerticalLine (roundToInt (cursorX), float (plot.getY()), float (plot.getBottom()));
+
+    const float liveDistY = float (plot.getBottom()) - float (plot.getHeight()) * norm (distanceGainDb (clampedDist, distSlope));
+    const float liveAirY  = float (plot.getBottom()) - float (plot.getHeight()) * jlimit (0.0f, 1.0f, airCutoffTarget (clampedDist, airAmt, ceiling) / ceiling);
+    g.setColour (t.accent);
+    g.fillEllipse (cursorX - 3.0f, liveDistY - 3.0f, 6.0f, 6.0f);
+    g.setColour (t.mod);
+    g.fillEllipse (cursorX - 3.0f, liveAirY - 3.0f, 6.0f, 6.0f);
+
+    // Divider
+    g.setColour (rgb (0x2f3946));
+    g.drawHorizontalLine (158, float (stageW), 1348.0f);
+
+    // --- Bottom: Continuous Gradient Output Meter ---
+    text (g, "OUTPUT (dBFS)", 1072, 164, 118, 20, dim, 10.8f, true, Justification::centredLeft);
+    text (g, "BED",    1224, 164, 38, 20, rgb (0x34d399), 10.5f, true);
+    text (g, "HEIGHT", 1266, 164, 62, 20, rgb (0x38bdf8), 10.5f, true);
+
+    constexpr int meterTop = 192;
+    constexpr int meterHeight = 274;
+    constexpr int meterBottom = meterTop + meterHeight; // 466
+
+    // dBFS scale labels & faint horizontal guide lines
+    for (int d : { 0, -6, -12, -18, -36, -60 })
+    {
+        const float frac = norm (float (d));
+        const int y = meterBottom - roundToInt (frac * float (meterHeight));
+        g.setColour (rgb (0x18212b));
+        g.drawHorizontalLine (y, 1100.0f, 1342.0f);
+        text (g, String (d), 1068, y - 6, 28, 12, dim.withAlpha (0.85f), 9.6f, true, Justification::centredRight);
+    }
+
+    // Continuous smooth gradient bars for 16 output channels
+    ColourGradient bedGrad (rgb (0x059669), 0.0f, float (meterBottom),
+                            rgb (0xef4444), 0.0f, float (meterTop), false);
+    bedGrad.addColour (0.55, rgb (0x10b981));
+    bedGrad.addColour (0.80, rgb (0xf59e0b));
+    bedGrad.addColour (0.93, rgb (0xf97316));
+
+    ColourGradient heightGrad (rgb (0x0284c7), 0.0f, float (meterBottom),
+                               rgb (0xef4444), 0.0f, float (meterTop), false);
+    heightGrad.addColour (0.55, rgb (0x38bdf8));
+    heightGrad.addColour (0.82, rgb (0xa78bfa));
+    heightGrad.addColour (0.93, rgb (0xf97316));
+
+    for (int i = 0; i < 16; ++i)
+    {
+        const int x = 1102 + i * 15;
+        constexpr int barW = 10;
+
+        const orbitalis::OutputSpeaker* sp = nullptr;
+        for (int n = 0; n < fmt.speakerCount; ++n)
+            if (fmt.speakers[size_t (n)].channel == i)
+                sp = &fmt.speakers[size_t (n)];
+
+        // Recessed bar track
+        g.setColour (sp != nullptr ? rgb (0x121922) : rgb (0x0b0f15));
+        g.fillRoundedRectangle (float (x), float (meterTop), float (barW), float (meterHeight), 2.0f);
+
+        if (sp == nullptr)
+            continue;
+
+        const float level = jlimit (0.0f, 1.0f, smoothLevels[size_t (i)]);
+        const int fillH = roundToInt (level * float (meterHeight));
+        if (fillH > 0)
+        {
+            Graphics::ScopedSaveState clip (g);
+            g.reduceClipRegion (x, meterBottom - fillH, barW, fillH);
+            g.setGradientFill (sp->isHeight ? heightGrad : bedGrad);
+            g.fillRoundedRectangle (float (x), float (meterTop), float (barW), float (meterHeight), 2.0f);
+        }
+
+        // Peak hold hairline
+        if (peaks[size_t (i)] > 0.01f)
+        {
+            const int peakY = meterBottom - roundToInt (jlimit (0.0f, 1.0f, peaks[size_t (i)]) * float (meterHeight));
+            g.setColour (Colours::white.withAlpha (0.92f));
+            g.fillRect (x, jmax (meterTop, peakY - 1), barW, 2);
+        }
+
+        // Clip LED cap at top when hitting >= -0.5 dBFS
+        if (clipHold[size_t (i)] > 0)
+        {
+            g.setColour (rgb (0xff3b30));
+            g.fillRect (x, meterTop, barW, 4);
+        }
+
+        const auto labelCol = sp->isHeight ? rgb (0x7dd3fc) : rgb (0x6ee7b7);
+        text (g, sp->label, x - 7, meterBottom + 4 + (i % 2) * 11, 24, 11, labelCol.withAlpha (0.92f), 9.4f, true);
+    }
+}
+
+//==============================================================================
+// Stage Mouse & Wheel Interactions (StageViewport local coordinates)
+//==============================================================================
+void Observatory::stageMouseWheel (const MouseEvent& e, const MouseWheelDetails& w)
+{
+    if (e.x >= stageW)
+        return;
+    if (std::abs (w.deltaY) < 1.0e-5f)
+        return;
+
+    // Smooth multiplicative zoom in [2m .. 100m]
+    const float factor = std::pow (0.88f, w.deltaY * 4.5f);
+    range = jlimit (2.0f, 100.0f, range * factor);
+    stageView.repaint();
+}
+
+void Observatory::stageMouseDoubleClick (const MouseEvent& e)
+{
+    if (scalePillBounds.contains (e.getPosition()))
+    {
+        range = 10.0f;
+        stageView.repaint();
+    }
+}
+
+void Observatory::stageMouseDown (const MouseEvent& e)
+{
+    if (e.x >= stageW)
+        return;
+    if (dome)
+    {
+        drag = -4;
+        oldYaw = yaw;
+        oldPitch = pitch;
+        return;
+    }
+
+    const auto centre = project (float (knobs[kCenterX].getValue()), float (knobs[kCenterZ].getValue()));
+    const auto p = e.position;
+    float best = 11.0f;
+    drag = -1;
+    auto candidate = [&] (int target, float d)
+    {
+        if (d < best)
+        {
+            best = d;
+            drag = target;
+        }
+    };
+
+    candidate (-2, p.getDistanceFrom (centre));
+    candidate (-3, p.getDistanceFrom (centre.translated (float (knobs[kRadius].getValue()) * stageRadiusPx / range, 0.0f)));
+
+    for (int i = 0; i < workingStack.count; ++i)
+    {
+        auto& m = workingStack.modifiers[size_t (i)];
+        if (! m.enabled || m.type == MT::random || m.type == MT::turbulence)
+            continue;
+        const auto delta = p - handle (i);
+        float d = delta.getDistanceFromOrigin();
+        if (m.type == MT::tether) d = std::abs (jmax (std::abs (delta.x), std::abs (delta.y)) - 12.0f);
+        if (m.type == MT::vortex) d = std::abs (d - 7.5f);
+        if (m.type == MT::wind)   d = std::abs (d - 3.0f);
+        if (i == selectedModifierIndex) d -= 0.1f;
+        if (handle (i).getDistanceFrom (centre) > 16.0f && delta.getDistanceFromOrigin() < 7.0f)
+            d = jmin (d, delta.getDistanceFromOrigin());
+        candidate (i, d);
+    }
+
+    if (drag >= 0)
+    {
+        selectedModifierIndex = drag;
+        updateModifierList();
+        updateModifierControls();
+    }
+    if (drag == -2)
+    {
+        param ("centerX").beginChangeGesture();
+        param ("centerZ").beginChangeGesture();
+    }
+    if (drag == -3)
+        param ("radius").beginChangeGesture();
+}
+
+void Observatory::stageMouseDrag (const MouseEvent& e)
+{
+    if (drag == -1)
+        return;
+
+    if (drag == -4)
+    {
+        yaw = oldYaw + float (e.getDistanceFromDragStartX()) * 0.009f;
+        pitch = jlimit (0.08f, 1.25f, oldPitch - float (e.getDistanceFromDragStartY()) * 0.007f);
+        stageView.repaint();
+        return;
+    }
+
+    const auto v = (e.position - Point (stageCx, stageCy)) * (range / stageRadiusPx);
+    auto set = [this] (const char* id, float value)
+    {
+        auto& p = param (id);
+        p.setValueNotifyingHost (p.convertTo0to1 (value));
+    };
+
+    if (drag == -2)
+    {
+        set ("centerX", v.x);
+        set ("centerZ", -v.y);
+    }
+    else if (drag == -3)
+    {
+        set ("radius", v.getDistanceFrom ({ float (knobs[kCenterX].getValue()), -float (knobs[kCenterZ].getValue()) }));
+    }
+    else if (drag >= 0 && drag < workingStack.count)
+    {
+        auto& m = workingStack.modifiers[size_t (drag)];
+        const float maxValue = (m.type == MT::wind) ? 50.0f : 20.0f;
+        setModifierFieldValue (0, jlimit (-maxValue, maxValue, v.x));
+        setModifierFieldValue (m.type == MT::vortex ? 1 : 2, jlimit (-maxValue, maxValue, -v.y));
         commitStack();
-        for(int i:{0,1,2})force[size_t(i)].setValue(getModifierFieldValue(i),dontSendNotification);
+        for (int i : { 0, 1, 2 })
+            force[size_t (i)].setValue (getModifierFieldValue (i), dontSendNotification);
     }
-    repaint();
+    stageView.repaint();
 }
-void Observatory::mouseUp(const MouseEvent&)
+
+void Observatory::stageMouseUp (const MouseEvent&)
 {
-    if(drag==-2){param("centerX").endChangeGesture();param("centerZ").endChangeGesture();}
-    if(drag==-3)param("radius").endChangeGesture();
-    drag=-1;
+    if (drag == -2)
+    {
+        param ("centerX").endChangeGesture();
+        param ("centerZ").endChangeGesture();
+    }
+    if (drag == -3)
+        param ("radius").endChangeGesture();
+    drag = -1;
+}
+
+//==============================================================================
+// Console Mouse & Wheel Interactions (UFI Slot Strip)
+//==============================================================================
+void Observatory::mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w)
+{
+    if (! poolDeckActive && Rectangle<int> (462, 618, 522, 38).contains (e.getPosition()))
+    {
+        firstSlot = jlimit (0, jmax (0, workingStack.count - 4), firstSlot + (w.deltaX + w.deltaY < 0.0f ? 1 : -1));
+        repaint (452, 618, 542, 38);
+    }
+}
+
+void Observatory::mouseDown (const MouseEvent& e)
+{
+    if (! poolDeckActive && Rectangle<int> (485, 620, 476, 34).contains (e.getPosition()))
+    {
+        const int i = firstSlot + (e.x - 485) / 119;
+        if (i >= workingStack.count)
+            return;
+        const int x = (e.x - 485) % 119;
+        auto& m = workingStack.modifiers[size_t (i)];
+        if (e.mods.isPopupMenu())
+        {
+            PopupMenu menu;
+            menu.setLookAndFeel (&skin);
+            menu.addItem (toggleEffect,    m.enabled ? "Bypass" : "Enable");
+            menu.addItem (duplicateEffect, "Duplicate", workingStack.canAdd());
+            menu.addItem (restoreDefaults, "Restore Defaults");
+            menu.addItem (resetFields,     "Reset All Fields");
+            menu.showMenuAsync (PopupMenu::Options().withTargetComponent (this).withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                [safe = Component::SafePointer<Observatory> (this), id = m.id] (int action)
+                {
+                    if (safe && action)
+                        safe->applyModifierAction (id, action);
+                });
+        }
+        else if (x < 18)
+            applyModifierAction (m.id, toggleEffect);
+        else if (x >= 99)
+            removeModifier (i);
+        else
+        {
+            selectedModifierIndex = i;
+            updateModifierControls();
+            repaint (452, 618, 542, 38);
+        }
+    }
+}
+
+void Observatory::mouseDrag (const MouseEvent&) {}
+void Observatory::mouseUp (const MouseEvent&) {}
+void Observatory::mouseDoubleClick (const MouseEvent&) {}
+
+//==============================================================================
+// OrbitalisAudioProcessorEditor — Flicker-Free Scaling Wrapper
+//==============================================================================
+OrbitalisAudioProcessorEditor::OrbitalisAudioProcessorEditor (OrbitalisAudioProcessor& p)
+    : AudioProcessorEditor (&p), panel (p)
+{
+    setOpaque (true);
+    addAndMakeVisible (panel);
+    panel.setBounds (0, 0, 1360, 840);
+
+    setResizable (true, true);
+    setResizeLimits (1020, 630, 1700, 1050);
+    if (auto* c = getConstrainer())
+        c->setFixedAspectRatio (1360.0 / 840.0);
+
+    panel.resizePercent = [this] (int n)
+    {
+        const int targetW = 1360 * n / 100;
+        const int targetH = 840 * n / 100;
+        if (getWidth() != targetW || getHeight() != targetH)
+            setSize (targetW, targetH);
+    };
+
+    int initial = 100;
+    if (auto* display = Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        if (display->userBounds.getHeight() < 915 || display->userBounds.getWidth() < 1400)
+            initial = display->userBounds.getHeight() < 790 ? 75 : 85;
+    panel.resizePercent (initial);
+}
+
+void OrbitalisAudioProcessorEditor::paint (Graphics& g)
+{
+    g.fillAll (rgb (0x14171d));
+}
+
+void OrbitalisAudioProcessorEditor::resized()
+{
+    const float scale = std::min (float (getWidth()) / 1360.0f, float (getHeight()) / 840.0f);
+    if (scale <= 0.0f)
+        return;
+
+    // Avoid redundant setTransform() churn & ensure exact Identity at 100% scale.
+    if (std::abs (scale - appliedScale) > 1.0e-4f)
+    {
+        appliedScale = scale;
+        panel.setBounds (0, 0, 1360, 840);
+        if (std::abs (scale - 1.0f) < 1.0e-4f)
+            panel.setTransform (AffineTransform {});
+        else
+            panel.setTransform (AffineTransform::scale (scale));
+    }
+
+    const int pct = roundToInt (scale * 100.0f);
+    if (pct != appliedPercent)
+    {
+        appliedPercent = pct;
+        panel.showScale (pct);
+    }
 }

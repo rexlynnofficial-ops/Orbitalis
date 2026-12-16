@@ -48,7 +48,7 @@ void AcousticProcessor::beginRamp (int i, float distance, float amount, float of
 {
     auto& v = voices[(size_t) i];
     const double d = distance <= 90 ? distance : 90 + 10 * std::tanh ((distance - 90.0) / 10);
-    const double target = std::clamp (amount*d/speedOfSound*currentSampleRate + offset, 0., double(mask-3));
+    const double target = std::clamp (amount*d/speedOfSound*currentSampleRate + offset, 0., double(mask-6));
     const float gain = acoustics::distanceGainTarget (distance, loss);
     const float cutoff = acoustics::airCutoffTarget (distance, air, maximumAirCutoff);
     const float inv = 1.f / float (length);
@@ -78,12 +78,40 @@ float AcousticProcessor::read (int i) noexcept
     const double change=std::clamp(pole*(voice.target-voice.delay),-0.95,0.95);
     voice.delay+=change;
     voice.ratio=1-change;
-    // Causal four-tap Lagrange stencil, shifted at zero delay.
-    const int start=std::max(0,int(voice.delay)-1);
-    const double x=voice.delay-start;
-    auto tap=[&](int j){return history[i&1][static_cast<std::size_t>((head-start-j)&mask)];};
-    float processedSample=float(-tap(0)*(x-1)*(x-2)*(x-3)/6+tap(1)*x*(x-2)*(x-3)/2
-                       -tap(2)*x*(x-1)*(x-3)/2+tap(3)*x*(x-1)*(x-2)/6);
+    float processedSample = 0.0f;
+    if (quality == DopplerQuality::linear)
+    {
+        const int start = std::max (0, int (voice.delay));
+        const double x = voice.delay - start;
+        const auto t0 = history[i & 1][static_cast<std::size_t> ((head - start) & mask)];
+        const auto t1 = history[i & 1][static_cast<std::size_t> ((head - start - 1) & mask)];
+        processedSample = static_cast<float> (t0 + x * (t1 - t0));
+    }
+    else if (quality == DopplerQuality::high)
+    {
+        // Causal six-tap Lagrange stencil (5th-order polynomial exactness).
+        const int start = std::max (0, int (voice.delay) - 2);
+        const double x = voice.delay - start;
+        auto tap = [&](int j) { return history[i & 1][static_cast<std::size_t> ((head - start - j) & mask)]; };
+        const double x0 = x, x1 = x - 1.0, x2 = x - 2.0, x3 = x - 3.0, x4 = x - 4.0, x5 = x - 5.0;
+        const double w0 = -(x1 * x2 * x3 * x4 * x5) / 120.0;
+        const double w1 =  (x0 * x2 * x3 * x4 * x5) / 24.0;
+        const double w2 = -(x0 * x1 * x3 * x4 * x5) / 12.0;
+        const double w3 =  (x0 * x1 * x2 * x4 * x5) / 12.0;
+        const double w4 = -(x0 * x1 * x2 * x3 * x5) / 24.0;
+        const double w5 =  (x0 * x1 * x2 * x3 * x4) / 120.0;
+        processedSample = static_cast<float> (tap(0) * w0 + tap(1) * w1 + tap(2) * w2
+                                            + tap(3) * w3 + tap(4) * w4 + tap(5) * w5);
+    }
+    else
+    {
+        // Causal four-tap Lagrange stencil, shifted at zero delay.
+        const int start=std::max(0,int(voice.delay)-1);
+        const double x=voice.delay-start;
+        auto tap=[&](int j){return history[i&1][static_cast<std::size_t>((head-start-j)&mask)];};
+        processedSample=float(-tap(0)*(x-1)*(x-2)*(x-3)/6+tap(1)*x*(x-2)*(x-3)/2
+                           -tap(2)*x*(x-1)*(x-3)/2+tap(3)*x*(x-1)*(x-2)/6);
+    }
     voice.smoothedAirGain += voice.gainStep;
     voice.smoothedAirCutoff += voice.cutoffStep;
     voice.coefficient += voice.coefficientStep;
