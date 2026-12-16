@@ -2757,8 +2757,8 @@ OrbitalisAudioProcessorEditor::OrbitalisAudioProcessorEditor (OrbitalisAudioProc
 
     int initial = 100;
     if (auto* display = Desktop::getInstance().getDisplays().getPrimaryDisplay())
-        if (display->userBounds.getHeight() < 915 || display->userBounds.getWidth() < 1400)
-            initial = display->userBounds.getHeight() < 790 ? 75 : 85;
+        if (display->userArea.getHeight() < 915 || display->userArea.getWidth() < 1400)
+            initial = display->userArea.getHeight() < 790 ? 75 : 85;
     panel.resizePercent (initial);
 }
 
