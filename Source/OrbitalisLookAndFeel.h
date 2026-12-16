@@ -111,7 +111,7 @@ struct Encoder final : Slider
         setSliderStyle (RotaryHorizontalVerticalDrag);
         setTextBoxStyle (NoTextBox, false, 0, 0);
         setRotaryParameters (1.25f * MathConstants<float>::pi, 2.75f * MathConstants<float>::pi, true);
-        setScrollWheelEnabled (false);
+        setScrollWheelEnabled (true);
     }
 
     void mouseDown (const MouseEvent& e) override

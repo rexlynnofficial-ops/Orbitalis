@@ -135,6 +135,8 @@ private:
     void stepPreset (int delta);
     void showPresetMenu();
     void promptSavePreset();
+    void showFieldPresetMenu();
+    void promptSaveFieldPreset();
 
     void showChoices (Button&, const juce::StringArray&, std::function<void (int)>);
     void openSettingsOverlay();

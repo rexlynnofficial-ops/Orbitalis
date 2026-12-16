@@ -105,15 +105,17 @@ namespace
 
     Colour tone (MT m)
     {
+        // Cohesive warm amber/gold family for all Force Fields so they never clash
+        // with the pure solid blue particles or neutral slate speaker map.
         switch (m)
         {
-            case MT::vortex:     return rgb (0xb8a0ff);
-            case MT::wind:       return rgb (0x56d6ff);
-            case MT::tether:     return rgb (0xffb954);
-            case MT::turbulence: return rgb (0x69e2b2);
-            case MT::random:     return rgb (0xff8693);
+            case MT::vortex:     return rgb (0xf5a524);
+            case MT::wind:       return rgb (0xeab308);
+            case MT::tether:     return rgb (0xf97316);
+            case MT::turbulence: return rgb (0xd99b43);
+            case MT::random:     return rgb (0xe08a3c);
         }
-        return Colours::white;
+        return rgb (0xf5a524);
     }
 
     struct FieldPanel final : Component
@@ -623,6 +625,120 @@ void Observatory::showPresetMenu()
         });
 }
 
+void Observatory::promptSaveFieldPreset()
+{
+    auto* dialog = new AlertWindow ("Save Force Field Preset",
+                                    "Save into ~/Library/Audio/Presets/G14 Sound/Orbitalis/Field Presets",
+                                    MessageBoxIconType::NoIcon, this);
+    dialog->setLookAndFeel (&skin);
+    dialog->addTextEditor ("name", "My Force Field", "Field Preset Name:");
+    dialog->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
+    dialog->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+
+    dialog->enterModalState (true,
+        ModalCallbackFunction::create ([safe = Component::SafePointer<Observatory> (this), dialog] (int result)
+        {
+            const auto name = dialog->getTextEditorContents ("name").trim();
+            dialog->setLookAndFeel (nullptr);
+            if (! safe || result != 1 || name.isEmpty())
+                return;
+            PresetManager::saveUserFieldPreset (safe->workingStack, name);
+        }), true);
+}
+
+void Observatory::showFieldPresetMenu()
+{
+    PopupMenu menu;
+    menu.setLookAndFeel (&skin);
+
+    menu.addSectionHeader ("FACTORY FORCE FIELDS  (REPLACES STACK)");
+    const char* factoryFields[] { "Crosswind", "Whirlpool", "Buffeting", "Jitter" };
+    for (int i = 0; i < 4; ++i)
+        menu.addItem (100 + i, factoryFields[i]);
+
+    const auto userFields = PresetManager::scanUserFieldPresets();
+    menu.addSeparator();
+    menu.addSectionHeader ("USER FIELD PRESETS");
+    if (userFields.empty())
+    {
+        menu.addItem (999, "(No user field presets saved yet)", false, false);
+    }
+    else
+    {
+        for (size_t i = 0; i < userFields.size(); ++i)
+            menu.addItem (1000 + int (i), userFields[i].getFileNameWithoutExtension());
+    }
+
+    menu.addSeparator();
+    menu.addItem (1, "Save Current Field...", workingStack.count > 0);
+    menu.addItem (2, "Clear All Force Slots", workingStack.count > 0);
+
+    if (! userFields.empty())
+    {
+        PopupMenu delMenu;
+        delMenu.setLookAndFeel (&skin);
+        for (size_t i = 0; i < userFields.size(); ++i)
+            delMenu.addItem (2000 + int (i), userFields[i].getFileNameWithoutExtension());
+        menu.addSubMenu ("Delete User Field Preset", delMenu);
+    }
+
+    menu.addItem (3, "Open Field Presets Folder");
+
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&appendBtn),
+        [safe = Component::SafePointer<Observatory> (this), userFields] (int result)
+        {
+            if (! safe || result <= 0)
+                return;
+            if (result == 1)
+            {
+                safe->promptSaveFieldPreset();
+            }
+            else if (result == 2)
+            {
+                safe->workingStack = orbitalis::MotionStack {};
+                safe->selectedModifierIndex = -1;
+                safe->commitStack();
+                safe->audioProcessor.requestResetFieldState();
+                safe->updateModifierList();
+                safe->updateModifierControls();
+            }
+            else if (result == 3)
+            {
+                PresetManager::revealFieldPresetsFolder();
+            }
+            else if (result >= 100 && result < 104)
+            {
+                // Replace entire UFI stack cleanly with standalone factory field preset
+                safe->workingStack = orbitalis::MotionStack {};
+                if (safe->workingStack.appendPreset (result - 100))
+                    safe->selectedModifierIndex = 0;
+                else
+                    safe->selectedModifierIndex = -1;
+                safe->commitStack();
+                safe->audioProcessor.requestResetFieldState();
+                safe->updateModifierList();
+                safe->updateModifierControls();
+            }
+            else if (result >= 1000 && size_t (result - 1000) < userFields.size())
+            {
+                orbitalis::MotionStack loaded;
+                if (PresetManager::loadUserFieldPreset (userFields[size_t (result - 1000)], loaded))
+                {
+                    safe->workingStack = loaded;
+                    safe->selectedModifierIndex = loaded.count > 0 ? 0 : -1;
+                    safe->commitStack();
+                    safe->audioProcessor.requestResetFieldState();
+                    safe->updateModifierList();
+                    safe->updateModifierControls();
+                }
+            }
+            else if (result >= 2000 && size_t (result - 2000) < userFields.size())
+            {
+                PresetManager::deleteUserFieldPreset (userFields[size_t (result - 2000)]);
+            }
+        });
+}
+
 void Observatory::openSettingsOverlay()
 {
     auto panel = std::make_unique<SettingsOverlay> (audioProcessor, settings,
@@ -752,16 +868,7 @@ Observatory::Observatory (OrbitalisAudioProcessor& p)
 
     makeBtn (appendBtn, String::fromUTF8 ("Presets \xe2\x96\xbe"), 808, 592, 82, 23, [this]
     {
-        showChoices (appendBtn, { "Crosswind", "Whirlpool", "Buffeting", "Jitter" }, [this] (int i)
-        {
-            if (workingStack.appendPreset (i))
-            {
-                selectedModifierIndex = workingStack.count - 2;
-                commitStack();
-                updateModifierList();
-                updateModifierControls();
-            }
-        });
+        showFieldPresetMenu();
     });
 
     makeBtn (fieldAutoBtn, "Field Auto", 896, 592, 88, 23, [this]
@@ -1163,7 +1270,7 @@ void Observatory::updateModifierList()
                         jlimit (selectedModifierIndex - 3, selectedModifierIndex, firstSlot));
     for (auto& b : addBtns)
         b.setEnabled (workingStack.canAdd());
-    appendBtn.setEnabled (workingStack.count <= 14);
+    appendBtn.setEnabled (true);
     repaint (452, 558, 542, 278);
 }
 
@@ -1858,43 +1965,81 @@ void Observatory::drawStage (Graphics& g)
         }
     }
 
-    // 2. Speaker Base Map — Muted, Low-Weight Architectural Backdrop
+    // 2. Speaker Base Map — Fixed Physical Listening Room Radius (scales naturally with zoom!)
     const auto& fmt = orbitalis::getOutputFormatInfo (visual.outputFormat);
     const auto neutralBed = settings.bedSpeakerColour (rgb (0x64788c));
-    const auto neutralHeight = settings.heightSpeakerColour (rgb (0x507d96));
+    const auto neutralHeight = settings.heightSpeakerColour (rgb (0x5d7a94));
+    constexpr float speakerBedRadiusM    = 5.0f;
+    constexpr float speakerHeightRadiusM = 3.6f;
+    constexpr float speakerHeightYM      = 3.4f;
+
+    // Subtle physical listening-room ring at 5m so zoom scale feels grounded in real space
+    if (! dome)
+    {
+        const float roomPx = speakerBedRadiusM * stageRadiusPx / range;
+        if (roomPx >= 6.0f && roomPx <= stageW * 1.2f)
+        {
+            Path roomCircle, dashedRoom;
+            roomCircle.addEllipse (origin.x - roomPx, origin.y - roomPx, 2.0f * roomPx, 2.0f * roomPx);
+            const float dashPat[] { 3.0f, 5.0f };
+            PathStrokeType (1.0f).createDashedStroke (dashedRoom, roomCircle, dashPat, 2);
+            g.setColour (neutralBed.withAlpha (0.28f));
+            g.fillPath (dashedRoom);
+        }
+    }
+    else
+    {
+        Path roomRing;
+        constexpr int segs = 40;
+        for (int k = 0; k <= segs; ++k)
+        {
+            const float a = float (k) * MathConstants<float>::twoPi / float (segs);
+            const auto pt = project (speakerBedRadiusM * std::sin (a), speakerBedRadiusM * std::cos (a), 0.0f);
+            if (k == 0) roomRing.startNewSubPath (pt);
+            else        roomRing.lineTo (pt);
+        }
+        g.setColour (neutralBed.withAlpha (0.22f));
+        g.strokePath (roomRing, PathStrokeType (1.0f));
+    }
 
     for (int i = 0; i < fmt.speakerCount; ++i)
     {
         const auto& sp = fmt.speakers[size_t (i)];
         if (sp.isLfe)
             continue;
-        const auto v = polar (degreesToRadians (sp.azimuthDegrees), range * (sp.isHeight ? 0.66f : 0.90f));
-        const auto p = project (v.x, v.y, sp.isHeight ? range * 0.66f : 0.0f);
+        const float spRadiusM = sp.isHeight ? speakerHeightRadiusM : speakerBedRadiusM;
+        const float spYM      = sp.isHeight ? speakerHeightYM : 0.0f;
+        const auto v = polar (degreesToRadians (sp.azimuthDegrees), spRadiusM);
+        const auto p = project (v.x, v.y, spYM);
         const auto baseColour = sp.isHeight ? neutralHeight : neutralBed;
 
         if (dome && sp.isHeight)
-            line (project (v.x, v.y, range * 0.75f), p, rgb (0x2c3a48), 1.0f);
+            line (project (v.x, v.y, 0.0f), p, neutralHeight.withAlpha (0.22f), 0.9f);
 
         const float a = smoothLevels[size_t (sp.channel)];
+        const float spScale = jlimit (0.55f, 1.25f, 10.0f / range);
         if (a > 0.02f)
         {
-            const float glowR = 8.0f + a * 12.0f;
-            ColourGradient halo (baseColour.brighter (0.3f).withAlpha (0.26f * a), p.x, p.y,
+            const float glowR = (7.0f + a * 11.0f) * spScale;
+            ColourGradient halo (baseColour.brighter (0.35f).withAlpha (0.26f * a), p.x, p.y,
                                  baseColour.withAlpha (0.0f), p.x + glowR, p.y, true);
             g.setGradientFill (halo);
             g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
         }
 
-        // Restrained outline ring + subtle fill on signal
-        circle (p, 4.0f, baseColour.withAlpha (0.45f + 0.45f * a), 1.15f);
+        const float ringR = 4.0f * spScale;
+        circle (p, ringR, baseColour.withAlpha (0.45f + 0.45f * a), 1.15f);
         if (a > 0.03f)
-            circle (p, 2.4f, baseColour.brighter (0.45f).withAlpha (0.85f * a));
+            circle (p, ringR * 0.58f, baseColour.brighter (0.45f).withAlpha (0.85f * a));
 
-        text (g, sp.label, roundToInt (p.x) - 16, roundToInt (p.y) + 6, 32, 12,
-              baseColour.withAlpha (0.58f + 0.35f * a), 9.8f, true);
+        if (range <= 45.0f)
+        {
+            text (g, sp.label, roundToInt (p.x) - 16, roundToInt (p.y + ringR) + 2, 32, 12,
+                  baseColour.withAlpha (0.56f + 0.34f * a), jlimit (8.2f, 10.0f, 9.6f * spScale), true);
+        }
     }
 
-    // 3. Vibrant Foreground Particles + Short Directional Trails + Depth Scaling
+    // 3. SpinTracer-Inspired Pure Solid Blue Particles + Short Directional Trails + Depth Scaling
     const auto primaryCol = settings.primaryParticleColour();
     const auto swarmCol   = settings.swarmParticleColour();
 
@@ -1909,12 +2054,12 @@ void Observatory::drawStage (Graphics& g)
         {
             const Point cur = project (tr[k][0], tr[k][2], tr[k][1]);
             const float frac = float (k) / float (tr.size());
-            line (prev, cur, swarmCol.withAlpha (0.34f * frac * frac), 0.7f + 0.9f * frac);
+            line (prev, cur, swarmCol.withAlpha (0.30f * frac * frac), 0.7f + 0.9f * frac);
             prev = cur;
         }
     }
 
-    // Short tapered directional comet tail for Primary Particle P1 (max 16 frames)
+    // Short tapered directional tail for Primary Particle P1 (max 16 frames)
     if (primaryTrail.size() >= 2)
     {
         Point prev = project (primaryTrail[0][0], primaryTrail[0][2], primaryTrail[0][1]);
@@ -1922,7 +2067,7 @@ void Observatory::drawStage (Graphics& g)
         {
             const Point cur = project (primaryTrail[k][0], primaryTrail[k][2], primaryTrail[k][1]);
             const float frac = float (k) / float (primaryTrail.size());
-            line (prev, cur, primaryCol.withAlpha (0.72f * frac * frac), 0.8f + 2.0f * frac);
+            line (prev, cur, primaryCol.withAlpha (0.68f * frac * frac), 0.8f + 2.0f * frac);
             prev = cur;
         }
     }
@@ -1949,29 +2094,28 @@ void Observatory::drawStage (Graphics& g)
         if (dome)
         {
             const auto floorPt = project (v[0], v[2], 0.0f);
-            line (p, floorPt, colour.withAlpha (isPrimary ? 0.45f : 0.26f), isPrimary ? 1.1f : 0.85f);
-            g.setColour (colour.withAlpha (isPrimary ? 0.28f : 0.16f));
-            const float sr = (isPrimary ? 6.0f : 3.8f) * df;
+            line (p, floorPt, colour.withAlpha (isPrimary ? 0.42f : 0.24f), isPrimary ? 1.05f : 0.8f);
+            g.setColour (colour.withAlpha (isPrimary ? 0.25f : 0.14f));
+            const float sr = (isPrimary ? 5.6f : 3.6f) * df;
             g.fillEllipse (floorPt.x - sr, floorPt.y - sr * 0.48f, sr * 2.0f, sr * 0.96f);
         }
 
-        const float coreR = (isPrimary ? 6.4f : 3.6f) * df;
-        const float glowR = coreR * (isPrimary ? 3.2f : 2.7f);
+        const float coreR = (isPrimary ? 6.4f : 4.0f) * df;
+        const float glowR = coreR * (isPrimary ? 2.4f : 2.0f);
 
-        // Soft luminous radial glow
-        ColourGradient glow (colour.withAlpha (isPrimary ? 0.44f : 0.30f), p.x, p.y,
+        // Tight subtle luminous halo (keeps SpinTracer crisp solid-disc feel)
+        ColourGradient glow (colour.withAlpha (isPrimary ? 0.34f : 0.22f), p.x, p.y,
                              colour.withAlpha (0.0f), p.x + glowR, p.y, true);
         g.setGradientFill (glow);
         g.fillEllipse (p.x - glowR, p.y - glowR, glowR * 2.0f, glowR * 2.0f);
 
-        // Crisp high-saturation core
-        circle (p, coreR, colour);
-        circle (p, coreR * 0.45f, Colours::white.withAlpha (isPrimary ? 0.92f : 0.62f));
-
+        // Pure solid blue disc
+        circle (p, coreR, isPrimary ? colour : colour.withAlpha (0.86f));
         if (isPrimary)
         {
-            text (g, "P1", roundToInt (p.x + coreR) + 3, roundToInt (p.y - coreR) - 12,
-                  24, 14, Colours::white, 11.5f, true, Justification::centredLeft);
+            circle (p, coreR + 1.2f, colour.brighter (0.45f).withAlpha (0.75f), 1.1f);
+            text (g, "P1", roundToInt (p.x + coreR) + 4, roundToInt (p.y - coreR) - 11,
+                  24, 14, colour.brighter (0.55f), 11.2f, true, Justification::centredLeft);
         }
     }
 
@@ -2239,7 +2383,8 @@ int Observatory::hitTestStageHandle (Point p) const
                                  float (knobs[kCenterY].getValue()));
     const auto rHandle = radiusHandlePoint();
 
-    float best = 13.0f;
+    // Generous 24px hit radius so grabbing Center, Radius, and Force handles feels effortless
+    float best = 24.0f;
     int hit = -1;
     auto candidate = [&] (int target, float d)
     {
@@ -2263,8 +2408,7 @@ int Observatory::hitTestStageHandle (Point p) const
         float d = delta.getDistanceFromOrigin();
         if (m.type == MT::tether) d = jmin (d, std::abs (jmax (std::abs (delta.x), std::abs (delta.y)) - 11.0f));
         if (m.type == MT::vortex) d = jmin (d, std::abs (d - 7.5f));
-        if (m.type == MT::wind)   d = std::abs (d - 3.0f);
-        if (i == selectedModifierIndex) d -= 0.15f;
+        if (i == selectedModifierIndex) d -= 0.25f;
         candidate (i, d);
     }
 

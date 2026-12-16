@@ -71,10 +71,10 @@ public:
 
         // Curated high-contrast swatches for Particles & Speakers
         static constexpr juce::uint32 primarySwatches[] {
-            0xffff6b35u, 0xfff59e0bu, 0xffff3b7fu, 0xffa855f7u, 0xff22c55eu, 0xffffffffu
+            0xff258effu, 0xff00b4ffu, 0xffff6b35u, 0xffff3b7fu, 0xff22c55eu, 0xffffffffu
         };
         static constexpr juce::uint32 swarmSwatches[] {
-            0xff22e6ffu, 0xff38bdf8u, 0xff34d399u, 0xfffde047u, 0xfff472b6u, 0xffc4b5fdu
+            0xff3b9effu, 0xff60a5fau, 0xff22e6ffu, 0xff34d399u, 0xfff472b6u, 0xffc4b5fdu
         };
         static constexpr juce::uint32 speakerSwatches[] {
             0xff64748bu, 0xff94a3b8u, 0xfff59e0bu, 0xff38bdf8u, 0xff10b981u, 0xffa78bfau

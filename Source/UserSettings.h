@@ -67,15 +67,15 @@ struct UserSettings
 
     juce::Colour primaryParticleColour() const noexcept
     {
-        // High-contrast vibrant coral-amber by default so particles pop unmistakably
-        // against the muted neutral speaker map.
-        return primaryParticleArgb != 0 ? juce::Colour (primaryParticleArgb) : juce::Colour (0xffff6b35u);
+        // Tonsturm SpinTracer-inspired pure solid blue so particles pop unmistakably
+        // against neutral slate speakers and warm-amber force fields.
+        return primaryParticleArgb != 0 ? juce::Colour (primaryParticleArgb) : juce::Colour (0xff258effu);
     }
 
     juce::Colour swarmParticleColour() const noexcept
     {
-        // High-contrast luminous cyan-mint by default.
-        return swarmParticleArgb != 0 ? juce::Colour (swarmParticleArgb) : juce::Colour (0xff22e6ffu);
+        // Cohesive pure blue for swarm particles.
+        return swarmParticleArgb != 0 ? juce::Colour (swarmParticleArgb) : juce::Colour (0xff3b9effu);
     }
 
     juce::Colour bedSpeakerColour (juce::Colour fallback) const noexcept
