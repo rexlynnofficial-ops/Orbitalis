@@ -1,0 +1,179 @@
+#pragma once
+#include "MotionEngine.h"
+#include "AcousticProcessor.h"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+#include "MotionTypes.h"
+#include "OutputFormats.h"
+#include "SpatialPanner.h"
+
+class OrbitalisAudioProcessor final : public juce::AudioProcessor
+{
+public:
+    OrbitalisAudioProcessor();
+    ~OrbitalisAudioProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "Orbitalis"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override;
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    bool isBusesLayoutSupported (const juce::AudioProcessor::BusesLayout&) const override;
+
+    // The modifier list is edited on the message thread. The audio thread receives
+    // full snapshots through a lock-free triple buffer.
+    orbitalis::MotionStack getModifierStack() const;
+    void setModifierStack (const orbitalis::MotionStack&);
+    std::uint32_t getModifierStackRevision() const noexcept;
+
+    // Last audio-thread state, published for the editor's coordinate view. This is
+    // intentionally visual-only and lock-free.
+    struct VisualState
+    {
+        std::array<float, 3> position {};
+        std::array<float, 3> velocity {};
+        std::array<float, orbitalis::maxOutputChannels> speakerLevels {};
+        float elevationDegrees = 0.0f;
+        float distance = 0.0f;
+        float azimuthDegrees = 0.0f;
+        float dopplerRatio = 1.0f;
+        float dopplerDelayMs = 0.0f;
+        float airGainDb = 0.0f;
+        float airCutoffHz = 20000.0f;
+        float inputLevelDb = -120.0f;
+        float energyEnvelope = 0.0f;
+        int outputFormat = orbitalis::defaultOutputFormatIndex;
+        int particleCount = 1;
+        std::array<std::array<float, 3>, orbitalis::maxParticles> particlePositions {};
+    };
+
+    static const juce::StringArray& factoryNames();
+    void loadFactory (int index);
+    static constexpr int fieldCount = 5 + orbitalis::maxModifiers;
+    juce::AudioParameterFloat& fieldParameter (int i) const { return *fieldParams[(size_t) i]; }
+    void requestResetFieldState() noexcept { resetRequested.store(true); }
+    void setMotionFrozen(bool value) { freeze->setValueNotifyingHost(value?1.f:0.f); }
+    VisualState getVisualState() const noexcept;
+
+private:
+    using MotionParameters=orbitalis::MotionEngine::MotionParameters;
+    using MotionState=orbitalis::MotionEngine::MotionState;
+    std::array<juce::AudioParameterFloat*, fieldCount> fieldParams {};
+    orbitalis::MotionEngine::Controls readControls() const;
+    orbitalis::MotionEngine motion;
+    orbitalis::AcousticProcessor acoustic;
+    std::atomic<bool> resetRequested {false};
+    juce::AudioParameterChoice* inputMode=nullptr;
+    juce::AudioParameterBool* freeze=nullptr;
+    class ModifierStackMailbox
+    {
+    public:
+        void publish (const orbitalis::MotionStack&) noexcept;
+        const orbitalis::MotionStack& forAudioThread (bool& changed) noexcept;
+
+    private:
+        static constexpr std::uint32_t freshFlag = 0x80000000u;
+        static constexpr std::uint32_t indexMask = 0x7fffffffu;
+
+        std::atomic<std::uint32_t> shared { 2 };
+        int writeIndex = 0;
+        int readIndex = 1;
+        std::array<orbitalis::MotionStack, 3> buffers {};
+    };
+
+    struct VisualTelemetry
+    {
+        std::array<std::atomic<float>,orbitalis::maxOutputChannels> levels {};
+        std::atomic<float> elevation {0};
+        std::atomic<float> positionX { 0.0f };
+        std::atomic<float> positionY { 0.0f };
+        std::atomic<float> positionZ { 0.0f };
+        std::atomic<float> velocityX { 0.0f };
+        std::atomic<float> velocityY { 0.0f };
+        std::atomic<float> velocityZ { 0.0f };
+        std::atomic<float> distance { 0.0f };
+        std::atomic<float> azimuthDegrees { 0.0f };
+        std::atomic<float> dopplerRatio { 1.0f };
+        std::atomic<float> dopplerDelayMs { 0.0f };
+        std::atomic<float> airGainDb { 0.0f };
+        std::atomic<float> airCutoffHz { 20000.0f };
+        std::atomic<float> inputLevelDb { -120.0f };
+        std::atomic<float> energyEnvelope { 0.0f };
+        std::atomic<int> outputFormat { orbitalis::defaultOutputFormatIndex };
+        std::atomic<int> particleCount { 1 };
+        std::array<std::atomic<float>, orbitalis::maxParticles> particleX {};
+        std::array<std::atomic<float>, orbitalis::maxParticles> particleY {};
+        std::array<std::atomic<float>, orbitalis::maxParticles> particleZ {};
+    };
+
+    MotionParameters readMotionParameters() const;
+    void consumePendingModifierStack();
+    void publishVisualState (const VisualState&) noexcept;
+
+    juce::AudioParameterFloat* azimuthParameter = nullptr;
+    juce::AudioParameterFloat* orbitRateParameter = nullptr;
+    juce::AudioParameterFloat* radiusParameter = nullptr;
+    juce::AudioParameterFloat* centerXParameter = nullptr;
+    juce::AudioParameterFloat* centerYParameter = nullptr;
+    juce::AudioParameterFloat* centerZParameter = nullptr;
+    juce::AudioParameterFloat* dopplerParameter = nullptr;
+    juce::AudioParameterFloat* distanceGainParameter = nullptr;
+    juce::AudioParameterFloat* airParameter = nullptr;
+
+    juce::AudioParameterChoice* energyModeParameter = nullptr;
+    juce::AudioParameterFloat* energyThresholdParameter = nullptr;
+    juce::AudioParameterFloat* energyAttackParameter = nullptr;
+    juce::AudioParameterFloat* energyReleaseParameter = nullptr;
+
+    juce::AudioParameterInt* particleCountParameter = nullptr;
+    juce::AudioParameterFloat* spreadParameter = nullptr;
+    juce::AudioParameterFloat* orbitSpreadParameter = nullptr;
+    juce::AudioParameterFloat* timeSpreadParameter = nullptr;
+    juce::AudioParameterFloat* levelSpreadParameter = nullptr;
+
+    int currentParticleCount = 1;
+
+    std::array<orbitalis::SpatialPanner::Gains, orbitalis::maxParticles> previousGains {};
+    int gainLayout = -1;
+    orbitalis::SpatialPanner panner;
+    int currentOutputFormat = orbitalis::defaultOutputFormatIndex;
+    bool outputLayoutValid = false;
+
+    double currentSampleRate = 48000.0;
+
+    MotionParameters currentMotion {};
+
+    float currentDopplerAmount = 1.0f;
+    float currentDistanceGainDb = 3.0f;
+    float currentAirAmount = 1.0f;
+    VisualTelemetry visualTelemetry;
+
+    orbitalis::MotionStack uiModifierStack;
+    mutable juce::SpinLock modifierStackLock;
+    std::atomic<std::uint32_t> modifierStackRevision { 0 };
+    ModifierStackMailbox modifierStackMailbox;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OrbitalisAudioProcessor)
+};
